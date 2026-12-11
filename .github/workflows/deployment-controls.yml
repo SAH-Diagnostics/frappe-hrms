@@ -32,11 +32,14 @@ jobs:
       - name: Remote sync preflight
         run: bash .github/scripts/__tests__/sync-repo.test.sh
 
-      - name: 2FA policy (configure_2fa.py)
+      - name: Boot-time sign-in policies (configure_2fa.py, configure_microsoft_login.py)
         run: python3 -m unittest discover -s docker/__tests__ -p 'test_*.py'
 
       - name: 2FA boot wiring (init.sh, env file, compose)
         run: bash docker/__tests__/init-2fa-policy.test.sh
+
+      - name: Microsoft sign-in boot wiring (init.sh, env file, compose)
+        run: bash docker/__tests__/init-microsoft-login.test.sh
 
       - name: Site-detection probe and DB password handling (init.sh)
         run: bash docker/__tests__/init-db-probe.test.sh
