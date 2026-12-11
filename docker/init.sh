@@ -568,6 +568,17 @@ apply_two_factor_policy() {
 }
 apply_two_factor_policy
 
+# Microsoft sign-in (docker/configure_microsoft_login.py) is off unless FRAPPE_MS_LOGIN_ENABLED=1.
+# Non-fatal like the 2FA policy: a refusal switches the sign-in button off, it never stops the ERP.
+MICROSOFT_LOGIN_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configure_microsoft_login.py"
+apply_microsoft_login() {
+    echo "=== Applying Microsoft sign-in configuration ==="
+    if ! (cd "$BENCH_DIR/sites" && "$BENCH_DIR/env/bin/python" "$MICROSOFT_LOGIN_SCRIPT" "$SITE_NAME"); then
+        echo "✗ Microsoft sign-in NOT configured — check the error above; password and authenticator sign-in are unaffected" >&2
+    fi
+}
+apply_microsoft_login
+
 bench --site "$SITE_NAME" clear-cache || true
 bench use "$SITE_NAME" || true
 
