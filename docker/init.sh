@@ -101,7 +101,7 @@ export PATH="${NVM_DIR}/versions/node/v${NODE_VERSION_DEVELOP}/bin/:${PATH}"
 #
 # This bump also brings in new Frappe features: Flow (an AI assistant that stays idle until an
 # administrator configures a model) and an MCP endpoint that a Frappe patch switches on during
-# `bench migrate` (System Settings > enable_mcp).
+# `bench migrate` (System Settings > enable_mcp). docker/configure_mcp.py keeps that endpoint off.
 #
 # THESE VALUES HAVE A DATE ON THEM. They were the `version-16` tips on 2026-12-14. Before this
 # reaches `main` -- which is what deploys production -- RE-DERIVE them and re-run
@@ -565,6 +565,18 @@ echo "=== Installing SAH CRM app (idempotent) ==="
 bench --site "$SITE_NAME" install-app sah_crm || true
 bench --site "$SITE_NAME" set-config developer_mode "$DEVELOPER_MODE_VALUE"
 bench --site "$SITE_NAME" enable-scheduler
+
+# Frappe's MCP endpoint (AI clients reading the site as a signed-in user) is kept off on every
+# boot: a Frappe patch switches it on during migrate. Policy: docker/configure_mcp.py.
+# Non-fatal like the 2FA policy below: exiting here would take the whole ERP down.
+MCP_POLICY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configure_mcp.py"
+apply_mcp_policy() {
+    echo "=== Applying MCP endpoint policy ==="
+    if ! (cd "$BENCH_DIR/sites" && "$BENCH_DIR/env/bin/python" "$MCP_POLICY_SCRIPT" "$SITE_NAME"); then
+        echo "✗ MCP policy NOT applied — the MCP endpoint may be ON; check the error above" >&2
+    fi
+}
+apply_mcp_policy
 
 # Two-factor authentication is re-asserted on every boot, so a rebuilt instance always comes
 # up with authenticator-app 2FA on. Policy and knobs: docker/configure_2fa.py.
