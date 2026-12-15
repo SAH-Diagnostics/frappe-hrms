@@ -91,15 +91,27 @@ export PATH="${NVM_DIR}/versions/node/v${NODE_VERSION_DEVELOP}/bin/:${PATH}"
 # account-takeover XSS issues. Pinning is only safe when the pin is maintained; an unmaintained
 # pin is worse than no pin, because it looks deliberate.
 #
-# THESE VALUES HAVE A DATE ON THEM. They were the `version-16` tips on 2026-09-23. Before this
+# RAISED 2026-12-14. The VC-648 values above had become exactly what that paragraph warns about:
+# the scheduled advisory check reported 11 high advisories against v16.35.0 / v16.36.0, all past
+# the 14-day standard, the oldest published 2026-11-06. The highest ceilings were frappe
+# `< 16.60.1` (GHSA-vwqr-4mjv-ffrm) and erpnext `< 16.53.0` (GHSA-m668-9q43-8g29). No advisory
+# affected hrms, but hrms moves too: erpnext v16.63.0 and hrms v16.60.3 both require
+# frappe >= 16.60.0, and hrms requires erpnext >= 16.50.0. The values below are the tagged
+# `version-16` tips of 2026-12-14.
+#
+# This bump also brings in new Frappe features: Flow (an AI assistant that stays idle until an
+# administrator configures a model) and an MCP endpoint that a Frappe patch switches on during
+# `bench migrate` (System Settings > enable_mcp). docker/configure_mcp.py keeps that endpoint off.
+#
+# THESE VALUES HAVE A DATE ON THEM. They were the `version-16` tips on 2026-12-14. Before this
 # reaches `main` -- which is what deploys production -- RE-DERIVE them and re-run
 # `.github/workflows/security-advisory-check.yml`. Merging a stale set is the same bug in a
 # new costume. The process that owns this is `helper/docs/erp-patch-and-dependency-process.md`
 # (SAH-root helper/, NOT in this repository -- do not "fix" this into a repo-relative link; that
 # folder holds production IP addresses and security-group ids and this repository is public).
-FRAPPE_REF="${FRAPPE_REF:-v16.35.0}"    # 012667b9c
-ERPNEXT_REF="${ERPNEXT_REF:-v16.36.0}"  # b30aa5334
-HRMS_REF="${HRMS_REF:-v16.20.0}"        # c0a04b80e
+FRAPPE_REF="${FRAPPE_REF:-v16.65.0}"    # 314dec450
+ERPNEXT_REF="${ERPNEXT_REF:-v16.63.0}"  # 316a03a7b
+HRMS_REF="${HRMS_REF:-v16.60.3}"        # 5853ecbd9
 
 # The bench is rebuilt inside every fresh container. sites/<site> is the frappe-site-data
 # volume mounted in place (docker-compose.yml), so Docker has already created $BENCH_DIR and
@@ -553,6 +565,18 @@ echo "=== Installing SAH CRM app (idempotent) ==="
 bench --site "$SITE_NAME" install-app sah_crm || true
 bench --site "$SITE_NAME" set-config developer_mode "$DEVELOPER_MODE_VALUE"
 bench --site "$SITE_NAME" enable-scheduler
+
+# Frappe's MCP endpoint (AI clients reading the site as a signed-in user) is kept off on every
+# boot: a Frappe patch switches it on during migrate. Policy: docker/configure_mcp.py.
+# Non-fatal like the 2FA policy below: exiting here would take the whole ERP down.
+MCP_POLICY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configure_mcp.py"
+apply_mcp_policy() {
+    echo "=== Applying MCP endpoint policy ==="
+    if ! (cd "$BENCH_DIR/sites" && "$BENCH_DIR/env/bin/python" "$MCP_POLICY_SCRIPT" "$SITE_NAME"); then
+        echo "✗ MCP policy NOT applied — the MCP endpoint may be ON; check the error above" >&2
+    fi
+}
+apply_mcp_policy
 
 # Two-factor authentication is re-asserted on every boot, so a rebuilt instance always comes
 # up with authenticator-app 2FA on. Policy and knobs: docker/configure_2fa.py.
