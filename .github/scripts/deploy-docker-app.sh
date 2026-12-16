@@ -52,7 +52,13 @@ echo "  Allow dirty tree: $ALLOW_DIRTY"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-SSH_OPTS=(-i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new)
+# Keepalives: the production deploy of 16 Dec 2026 lost its SSH session two minutes into
+# verify-site.sh, and with nothing probing the link the job waited two hours on a dead
+# connection. ServerAlive probes every 30s and gives up after four misses, so a dead session
+# fails the job in about two minutes; a long silent remote command is unaffected, because the
+# server answers the probes. ConnectTimeout bounds a box that does not answer at all.
+SSH_OPTS=(-i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new
+          -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4)
 SSH_TARGET="$LIGHTSAIL_USER@$LIGHTSAIL_HOST"
 
 # Step 1 - bring the checkout to origin/$BRANCH_NAME. Piped in as a real file rather than
@@ -119,6 +125,14 @@ echo "✓ Docker API \$docker_api supports volume.subpath"
 # for the same reason: before down, while the running stack is still up.
 if ! sudo docker compose --env-file $DEPLOY_DIR/.env -f $DOCKER_COMPOSE_FILE config -q; then
     echo "FATAL: docker compose cannot parse $DOCKER_COMPOSE_FILE (cause above; an old Compose plugin rejects volume.subpath)." >&2
+    echo "The running stack was left up." >&2
+    exit 1
+fi
+
+# Docker will not start a container whose log driver it cannot reach, so a host without journald
+# would lose the stack at the up below. Check before down, while the running stack is still up.
+if grep -qx 'FRAPPE_LOG_DRIVER=journald' $DEPLOY_DIR/.env && [ ! -S /run/systemd/journal/socket ]; then
+    echo "FATAL: .env sets FRAPPE_LOG_DRIVER=journald but this host has no journald socket." >&2
     echo "The running stack was left up." >&2
     exit 1
 fi
