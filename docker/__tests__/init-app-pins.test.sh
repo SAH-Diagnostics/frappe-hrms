@@ -62,8 +62,8 @@ echo
 echo "T2: the pins are the versions that clear every known high/critical advisory"
 # NOT "the versions production is running" -- that was the old rationale, and it is exactly
 # what went wrong: production's versions carried 20 open high/critical advisories (4 critical,
-# the oldest 27 days past the 14-day standard). These are the clearing versions; every
-# advisory ceiling on the v16 line is `< 16.35.0`.
+# the oldest 27 days past the 14-day standard). These are the clearing versions; on 2026-12-14
+# the highest advisory ceilings on the v16 line were frappe `< 16.60.1` and erpnext `< 16.53.0`.
 #
 # Tags, not SHAs: `bench init --frappe-branch` and `bench get-app --branch` forward to
 # `git clone --branch`, which takes a branch or tag but not an arbitrary commit.
@@ -79,9 +79,9 @@ check_pin() { # var, expected
         bad "$1 is '$actual', expected '$2'"
     fi
 }
-check_pin FRAPPE_REF  v16.35.0
-check_pin ERPNEXT_REF v16.36.0
-check_pin HRMS_REF    v16.20.0
+check_pin FRAPPE_REF  v16.65.0
+check_pin ERPNEXT_REF v16.63.0
+check_pin HRMS_REF    v16.60.3
 echo
 
 # ---------------------------------------------------------------------------
@@ -291,13 +291,13 @@ echo "T8: the three pins satisfy each other's declared compatibility ranges"
 # and CI coverage would be a convenience; because it only warns, this suite is the only thing
 # between a bad bump and a quietly wrong payroll system.
 #
-# The constraint is not trivially satisfied, so this is not a formality. erpnext v16.36.0
-# requires frappe >= 16.21.0 -- a floor well inside the v16 line. Bumping erpnext forward while
+# The constraint is not trivially satisfied, so this is not a formality. erpnext v16.63.0
+# requires frappe >= 16.60.0 -- a floor well inside the v16 line. Bumping erpnext forward while
 # leaving frappe behind, or rolling frappe back on its own, is exactly the plausible mistake, and
 # nothing else in this repository would catch it.
 #
 # RECORDED, NOT FETCHED. The suite is hermetic by design, so the ranges below are a snapshot read
-# from upstream at the pinned tags on 2026-09-24. **Re-read them whenever a pin moves**:
+# from upstream at the pinned tags on 2026-12-14. **Re-read them whenever a pin moves**:
 #
 #   curl -sfL https://raw.githubusercontent.com/frappe/erpnext/$ERPNEXT_REF/pyproject.toml \
 #     | grep -A3 'tool.bench.frappe-dependencies'
@@ -326,25 +326,25 @@ else
     bad "the version comparator is wrong; every compatibility assertion below is unreliable"
 fi
 
-# erpnext -> frappe:  >= 16.21.0, < 17.0.0   (erpnext v16.36.0 pyproject)
-if ver_ge "$FR" "16.21.0" && ver_lt "$FR" "17.0.0"; then
-    ok "frappe $FR satisfies erpnext's declared range >= 16.21.0, < 17.0.0"
+# erpnext -> frappe:  >= 16.60.0, < 17.0.0   (erpnext v16.63.0 pyproject)
+if ver_ge "$FR" "16.60.0" && ver_lt "$FR" "17.0.0"; then
+    ok "frappe $FR satisfies erpnext's declared range >= 16.60.0, < 17.0.0"
 else
-    bad "frappe $FR does NOT satisfy erpnext's declared frappe range >= 16.21.0, < 17.0.0"
+    bad "frappe $FR does NOT satisfy erpnext's declared frappe range >= 16.60.0, < 17.0.0"
 fi
 
-# hrms -> frappe:  >= 16.0.0, < 17.0.0       (hrms v16.20.0 pyproject)
-if ver_ge "$FR" "16.0.0" && ver_lt "$FR" "17.0.0"; then
-    ok "frappe $FR satisfies hrms's declared range >= 16.0.0, < 17.0.0"
+# hrms -> frappe:  >= 16.60.0, < 17.0.0      (hrms v16.60.3 pyproject)
+if ver_ge "$FR" "16.60.0" && ver_lt "$FR" "17.0.0"; then
+    ok "frappe $FR satisfies hrms's declared range >= 16.60.0, < 17.0.0"
 else
-    bad "frappe $FR does NOT satisfy hrms's declared frappe range >= 16.0.0, < 17.0.0"
+    bad "frappe $FR does NOT satisfy hrms's declared frappe range >= 16.60.0, < 17.0.0"
 fi
 
-# hrms -> erpnext:  >= 16.0.0, < 17.0.0      (hrms v16.20.0 pyproject)
-if ver_ge "$EN" "16.0.0" && ver_lt "$EN" "17.0.0"; then
-    ok "erpnext $EN satisfies hrms's declared range >= 16.0.0, < 17.0.0"
+# hrms -> erpnext:  >= 16.50.0, < 17.0.0     (hrms v16.60.3 pyproject)
+if ver_ge "$EN" "16.50.0" && ver_lt "$EN" "17.0.0"; then
+    ok "erpnext $EN satisfies hrms's declared range >= 16.50.0, < 17.0.0"
 else
-    bad "erpnext $EN does NOT satisfy hrms's declared erpnext range >= 16.0.0, < 17.0.0"
+    bad "erpnext $EN does NOT satisfy hrms's declared erpnext range >= 16.50.0, < 17.0.0"
 fi
 
 # hrms/hooks.py carries `required_apps = ["frappe/erpnext"]`, so erpnext must actually be
