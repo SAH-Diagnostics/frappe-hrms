@@ -48,6 +48,10 @@
 #       required deploy secret; nothing removes the volume, and the first deploy with it copies
 #       the running container's files in before `compose down` (never its random key)
 #   T18 the ERP exposure monitor runs daily, is read-only, holds no secrets and fails on SSH
+#   T19 a deploy cannot hang and cannot lose the boot log: every deploy-docker-app.sh SSH session has
+#       keepalives and a connect timeout, every workflow step that opens an SSH session to the box
+#       has timeout-minutes, and the frappe
+#       container logs to journald on deployed hosts (checked before the stack goes down)
 #
 # REPO_ROOT can be overridden to run the same assertions against another checkout, which is
 # how red-on-base and mutation runs are produced. Nothing here touches a network or AWS.
@@ -238,7 +242,7 @@ for root in $SCAN_ROOTS; do
         roots_ok=0
         continue
     fi
-    root_files="$(find "$REPO_ROOT/$root" -type f | xargs -r grep -Il . | wc -l | tr -d ' ')"
+    root_files="$(find "$REPO_ROOT/$root" -type f -print0 | xargs -0 -r grep -Il . | wc -l | tr -d ' ')"
     if [ "$root_files" -ge 1 ]; then
         pass "T6 scan root $root/ contributes $root_files text file(s)"
     else
@@ -817,6 +821,50 @@ if require_file T18 "$path"; then
     check "T18 $MONITOR_WORKFLOW: no AWS credentials action" 0 "$(lf "$path" | grep -c 'configure-aws-credentials')"
     check "T18 $MONITOR_WORKFLOW: runs check-public-tls.sh" 1 "$(lf "$path" | grep -c 'bash \.github/scripts/check-public-tls\.sh')"
     check "T18 $MONITOR_WORKFLOW: SSH is not tolerated as a warning" 0 "$(lf "$path" | grep -cE '^[[:space:]]+22\)')"
+fi
+echo
+
+# ---------------------------------------------------------------------------
+echo "T19: a deploy cannot hang on a dead box, and the frappe boot log outlives the container"
+# 16 Dec 2026: the production deploy lost its SSH session two minutes into verify-site.sh and
+# waited two hours on it; the first boot then crashed, and its log went with the container.
+path="$REPO_ROOT/.github/scripts/deploy-docker-app.sh"
+if require_file T19 "$path"; then
+    opts="$(lf "$path" | awk '/^SSH_OPTS=\(/ { b = 1 } b { print } b && /\)[[:space:]]*$/ { exit }')"
+    for opt in ConnectTimeout=20 ServerAliveInterval=30 ServerAliveCountMax=4 StrictHostKeyChecking=accept-new; do
+        check "T19 deploy-docker-app.sh: SSH_OPTS sets $opt" 1 "$(grep -c -- "-o $opt" <<< "$opts")"
+    done
+    check "T19 deploy-docker-app.sh: every ssh call uses SSH_OPTS (non-vacuous)" 3 \
+        "$(lf "$path" | grep -E '^ssh ' | grep -cF '"${SSH_OPTS[@]}"')"
+    check "T19 deploy-docker-app.sh: no ssh call without SSH_OPTS" 0 \
+        "$(lf "$path" | grep -E '^ssh ' | grep -vcF '"${SSH_OPTS[@]}"')"
+    guard_line="$(lf "$path" | grep -n "FRAPPE_LOG_DRIVER=journald' .*/run/systemd/journal/socket" | head -1 | cut -d: -f1)"
+    down_line="$(lf "$path" | grep -n 'docker compose .* down' | head -1 | cut -d: -f1)"
+    check "T19 deploy-docker-app.sh: the journald check runs before compose down" yes \
+        "$([ -n "$guard_line" ] && [ -n "$down_line" ] && [ "$guard_line" -lt "$down_line" ] && echo yes || echo no)"
+fi
+for wf in deploy-prod.yml deploy-staging.yml deploy-dev.yml; do
+    path="$WORKFLOW_DIR/$wf"
+    require_file T19 "$path" || continue
+    for step in "Test SSH connection" "Install Docker dependencies" "Configure host firewall (VC-647)" \
+        "Transfer environment file" "Deploy application" "Get container status"; do
+        limit="$(lf "$path" | awk -v step="$step" '
+            /^[[:space:]]+- name: / { if (b) exit; name = $0; sub(/^[[:space:]]+- name: /, "", name); b = (name == step); next }
+            b && /^[[:space:]]+timeout-minutes:/ { print $2; exit }
+        ')"
+        check "T19 $wf: \"$step\" has timeout-minutes" yes "$([ -n "$limit" ] && [ "$limit" -gt 0 ] && echo yes || echo no)"
+    done
+done
+path="$REPO_ROOT/docker/docker-compose.yml"
+if require_file T19 "$path"; then
+    driver="$(lf "$path" | awk '/^  frappe:/ { b = 1; next } b && /^  [a-z]/ { exit } b && /^      driver:/ { print $2 }')"
+    check "T19 docker-compose.yml: frappe's log driver comes from FRAPPE_LOG_DRIVER, json-file locally" \
+        '${FRAPPE_LOG_DRIVER:-json-file}' "$driver"
+fi
+path="$REPO_ROOT/.github/scripts/generate-env-file.sh"
+if require_file T19 "$path"; then
+    check "T19 generate-env-file.sh: deploys set FRAPPE_LOG_DRIVER=journald" 1 \
+        "$(lf "$path" | grep -cxF 'echo "FRAPPE_LOG_DRIVER=journald" >> "$OUTPUT_ENV_FILE"')"
 fi
 echo
 

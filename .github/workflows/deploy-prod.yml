@@ -83,6 +83,10 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Test SSH connection
+        # Each step that opens an SSH session to the box has a limit, so a box that dies mid-step
+        # fails the job instead of holding it to GitHub's six-hour default. Healthy runs take
+        # seconds; installing Docker on a fresh box takes a few minutes.
+        timeout-minutes: 5
         run: |
           source ${{ github.workspace }}/secrets.env
           .github/scripts/test-ssh-connection.sh \
@@ -91,6 +95,7 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Install Docker dependencies
+        timeout-minutes: 15
         run: |
           source ${{ github.workspace }}/secrets.env
           .github/scripts/install-docker-dependencies.sh \
@@ -99,6 +104,7 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Configure host firewall (VC-647)
+        timeout-minutes: 5
         run: |
           source ${{ github.workspace }}/secrets.env
           .github/scripts/configure-host-firewall.sh \
@@ -107,6 +113,7 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Transfer environment file
+        timeout-minutes: 5
         run: |
           source ${{ github.workspace }}/secrets.env
           .github/scripts/copy-file-to-instance.sh \
@@ -118,6 +125,10 @@ jobs:
 
       - name: Deploy application
         id: deploy
+        # A backstop for anything verify-site.sh and the SSH keepalives do not catch. The worst
+        # healthy run is about 35 minutes (rebuild, 15 min for the site to answer, 10 for the
+        # scheduler); the production deploy of 16 Dec 2026 instead hung for two hours.
+        timeout-minutes: 45
         run: |
           source ${{ github.workspace }}/secrets.env
           # Verify the public URL, so a green job means the site actually served a
@@ -139,6 +150,9 @@ jobs:
 
       - name: Get container status
         if: always()
+        # Runs after a failed deploy too, when the box may not answer: bounded so the SSH-access
+        # revoke below still runs promptly.
+        timeout-minutes: 3
         run: |
           source ${{ github.workspace }}/secrets.env
           ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new \

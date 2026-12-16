@@ -42,6 +42,13 @@ services:
     image: frappe/bench:v5.31.0@sha256:6968600ad6524a150ee6cf2e1e58faa93932000565946abf1795c7f268751409
     restart: unless-stopped
     command: bash /workspace/init.sh
+    # Deploys log to journald (generate-env-file.sh sets FRAPPE_LOG_DRIVER): the boot log then
+    # outlives the container. On 16 Dec 2026 a production boot crashed and the only record of why
+    # was deleted when the container was recreated to bring the site back. Read it on the box with
+    # `sudo journalctl CONTAINER_NAME=docker-frappe-1`. json-file, Docker's default, keeps local dev
+    # working on a host without journald.
+    logging:
+      driver: ${FRAPPE_LOG_DRIVER:-json-file}
     environment:
       - SHELL=/bin/bash
       # Database configuration - use external RDS if provided, otherwise local MariaDB
