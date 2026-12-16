@@ -568,7 +568,8 @@ bench --site "$SITE_NAME" enable-scheduler
 
 # Frappe's MCP endpoint (AI clients reading the site as a signed-in user) is kept off on every
 # boot: a Frappe patch switches it on during migrate. Policy: docker/configure_mcp.py.
-# Non-fatal like the 2FA policy below: exiting here would take the whole ERP down.
+# Non-fatal like the 2FA policy below: exiting here would take the whole ERP down. A deploy still
+# goes red when the endpoint stays on: verify-site.sh checks that /api/v2/mcp answers 404.
 MCP_POLICY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/configure_mcp.py"
 apply_mcp_policy() {
     echo "=== Applying MCP endpoint policy ==="
