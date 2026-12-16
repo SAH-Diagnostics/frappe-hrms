@@ -238,7 +238,7 @@ for root in $SCAN_ROOTS; do
         roots_ok=0
         continue
     fi
-    root_files="$(find "$REPO_ROOT/$root" -type f | xargs -r grep -Il . | wc -l | tr -d ' ')"
+    root_files="$(find "$REPO_ROOT/$root" -type f -print0 | xargs -0 -r grep -Il . | wc -l | tr -d ' ')"
     if [ "$root_files" -ge 1 ]; then
         pass "T6 scan root $root/ contributes $root_files text file(s)"
     else
