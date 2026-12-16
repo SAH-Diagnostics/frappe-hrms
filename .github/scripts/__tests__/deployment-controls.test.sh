@@ -48,8 +48,9 @@
 #       required deploy secret; nothing removes the volume, and the first deploy with it copies
 #       the running container's files in before `compose down` (never its random key)
 #   T18 the ERP exposure monitor runs daily, is read-only, holds no secrets and fails on SSH
-#   T19 a deploy cannot hang and cannot lose the boot log: every deploy SSH session has keepalives
-#       and a connect timeout, the deploy and status steps have timeout-minutes, and the frappe
+#   T19 a deploy cannot hang and cannot lose the boot log: every deploy-docker-app.sh SSH session has
+#       keepalives and a connect timeout, every workflow step that opens an SSH session to the box
+#       has timeout-minutes, and the frappe
 #       container logs to journald on deployed hosts (checked before the stack goes down)
 #
 # REPO_ROOT can be overridden to run the same assertions against another checkout, which is
@@ -845,10 +846,10 @@ fi
 for wf in deploy-prod.yml deploy-staging.yml deploy-dev.yml; do
     path="$WORKFLOW_DIR/$wf"
     require_file T19 "$path" || continue
-    for step in "Deploy application" "Get container status"; do
+    for step in "Test SSH connection" "Install Docker dependencies" "Configure host firewall (VC-647)" \
+        "Transfer environment file" "Deploy application" "Get container status"; do
         limit="$(lf "$path" | awk -v step="$step" '
-            $0 ~ "^[[:space:]]+- name: " step "$" { b = 1; next }
-            b && /^[[:space:]]+- name:/ { exit }
+            /^[[:space:]]+- name: / { if (b) exit; name = $0; sub(/^[[:space:]]+- name: /, "", name); b = (name == step); next }
             b && /^[[:space:]]+timeout-minutes:/ { print $2; exit }
         ')"
         check "T19 $wf: \"$step\" has timeout-minutes" yes "$([ -n "$limit" ] && [ "$limit" -gt 0 ] && echo yes || echo no)"

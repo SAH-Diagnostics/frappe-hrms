@@ -35,6 +35,10 @@
 # check in minutes instead of hanging the deploy (16 Dec 2026: two hours). T18 runs the script from
 # before the bound against the same hung container and shows it waits until it is killed.
 #
+# T19: a scheduler attempt cut off by EXEC_TIMEOUT counts against SCHEDULER_TIMEOUT, so a container
+# that hangs every attempt fails the check in about SCHEDULER_TIMEOUT + EXEC_TIMEOUT. The script
+# before this counted only the sleeps; its control run makes more attempts in the same window.
+#
 # Run:  bash .github/scripts/__tests__/verify-site.test.sh
 # Exit: 0 = all pass, 1 = a failure
 
@@ -627,6 +631,38 @@ if git -C "$SCRIPT_DIR" show "$PRE_BOUND_REF:.github/scripts/remote/verify-site.
     check "pre-bound script is still waiting after 8s -- T17 detects the gap" 124 "$?"
 else
     fail "could not read $PRE_BOUND_REF:.github/scripts/remote/verify-site.sh -- the control did not run (fetch full history)"
+fi
+echo
+
+# T19 — a hung scheduler attempt uses up the scheduler window. Each attempt hangs and is cut off
+# after 1s, the window is 2s and the sleep 1s: attempt 1 at 0s, attempt 2 at 2s (1s cut off + 1s
+# sleep), then 3s >= 2s ends the check. Counting only the sleeps gives a third attempt at 2s.
+echo "T19: a scheduler attempt cut off by EXEC_TIMEOUT counts against SCHEDULER_TIMEOUT"
+run_sched_hang() { # $1 = script, $2 = scenario dir
+    make_stubs "$2/bin" 200
+    mkdir -p "$2/deploy"
+    PATH="$2/bin:$PATH" FAILURE_LOG_DIR="$2/var-log" SCHEDULER_TIMEOUT=2 SCHEDULER_INTERVAL=1 \
+        EXEC_TIMEOUT=1 HANG_ON=/env/bin/python HANG_SECONDS=30 \
+        timeout 30 bash "$1" "$2/deploy" docker-compose.yml http://localhost:8000 2 1 \
+        > "$2/stdout" 2> "$2/stderr"
+    echo $? > "$2/status"
+}
+S19="$WORK/s19"; run_sched_hang "$SCRIPT_UNDER_TEST" "$S19"
+check "hung scheduler: exited 1" 1 "$(cat "$S19/status")"
+check "hung scheduler: stderr says unreachable" 1 \
+    "$(grep -cF 'FATAL: scheduler check failed (state: unreachable)' "$S19/stderr")"
+check "hung scheduler: 2 attempts in a 2s window when each is cut off after 1s" 2 \
+    "$(grep -c '^scheduler attempt ' "$S19/stdout")"
+check "hung scheduler: attempt 2 is logged after the cut-off second and the sleep" 1 \
+    "$(grep -c '^scheduler attempt 2 (2s): unreachable$' "$S19/stdout")"
+PRE_WINDOW_REF="5e26e7483a6952edaca952564307ae5d9856d7f0"
+BASE19="$WORK/pre-window-verify-site.sh"
+if git -C "$SCRIPT_DIR" show "$PRE_WINDOW_REF:.github/scripts/remote/verify-site.sh" > "$BASE19" 2>/dev/null; then
+    run_sched_hang "$BASE19" "$WORK/s19-base"
+    check "pre-change script makes 3 attempts in the same window -- T19 detects the gap" 3 \
+        "$(grep -c '^scheduler attempt ' "$WORK/s19-base/stdout")"
+else
+    fail "could not read $PRE_WINDOW_REF:.github/scripts/remote/verify-site.sh -- the control did not run (fetch full history)"
 fi
 echo
 

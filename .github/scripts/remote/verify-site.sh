@@ -139,7 +139,7 @@ SCHED_PY
 }
 
 check_scheduler() {
-    local started state elapsed=0 attempt=0
+    local started state rc elapsed=0 attempt=0
     started="$(bounded sudo docker inspect -f '{{.State.StartedAt}}' "$(bounded "${COMPOSE[@]}" ps -q frappe 2>/dev/null)" 2>/dev/null)" || started=""
     if [ -z "$started" ]; then
         echo "FATAL: scheduler check failed (state: no-container)." >&2
@@ -148,7 +148,8 @@ check_scheduler() {
 
     while :; do
         attempt=$((attempt + 1))
-        state="$(scheduler_state "$started")" || state="unreachable"
+        rc=0
+        state="$(scheduler_state "$started")" || { rc=$?; state="unreachable"; }
         case "$state" in
             advancing | paused | invisible | inactive | no-scheduler | stalled | error | unreachable) ;;
             *) state="error" ;;
@@ -172,6 +173,10 @@ check_scheduler() {
                 break
                 ;;
         esac
+        # An attempt that `timeout` cut off (124, or 137 after the kill) took EXEC_TIMEOUT seconds.
+        # Counting only the sleeps let a container that hangs every attempt hold this loop for about
+        # 50 minutes with the defaults, past the deploy step's 45-minute limit, while the log said 600s.
+        case "$rc" in 124 | 137) elapsed=$((elapsed + EXEC_TIMEOUT)) ;; esac
         [ "$elapsed" -ge "$SCHEDULER_TIMEOUT" ] && break
         sleep "$SCHEDULER_INTERVAL"
         elapsed=$((elapsed + SCHEDULER_INTERVAL))
