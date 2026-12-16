@@ -28,7 +28,8 @@
 # check and shows it passed a symlinked site. A pause in site_config warns and passes.
 #
 # T15-T16: a site that answers must also answer 404 at /api/v2/mcp, or the deploy goes red; a
-# Frappe patch switches the MCP endpoint on during migrate. T16 pins the script before the check.
+# Frappe patch switches the MCP endpoint on during migrate. The 404 counts only when
+# /api/v2/method/ping answers 200 through the same prefix. T16 pins the script before the check.
 #
 # Run:  bash .github/scripts/__tests__/verify-site.test.sh
 # Exit: 0 = all pass, 1 = a failure
@@ -114,7 +115,8 @@ echo "curl: (7) Failed to connect to localhost port 8000: Connection refused" >&
 exit 7
 STUB
     else
-        # The health check gets $2; the MCP probe gets MCP_HTTP (000 = connection refused).
+        # The health check gets $2; the MCP probe gets MCP_HTTP and the ping control PING_HTTP
+        # (000 = connection refused).
         echo "$2" > "$1/health-code"
         cat > "$1/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -123,6 +125,10 @@ case " $* " in
     *"/api/v2/mcp "*)
         printf %s "${MCP_HTTP:-404}"
         [ "${MCP_HTTP:-404}" = "000" ] && exit 7
+        ;;
+    *"/api/v2/method/ping "*)
+        printf %s "${PING_HTTP:-200}"
+        [ "${PING_HTTP:-200}" = "000" ] && exit 7
         ;;
     *) printf %s "$(cat "$(dirname "$0")/health-code")" ;;
 esac
@@ -536,6 +542,19 @@ for code in 404 200 401 403 417 500 000; do
 done
 check "the probe is one POST to the health-check URL's /api/v2/mcp" 1 \
     "$(grep -cE -- '-X POST http://localhost:8000/api/v2/mcp$' "$WORK/s15-404/curl.log")"
+check "the ping control is one POST through the same prefix" 1 \
+    "$(grep -cE -- '-X POST http://localhost:8000/api/v2/method/ping$' "$WORK/s15-404/curl.log")"
+# A server that 404s every path (the API not routed) must not read as "MCP off".
+for ping in 404 502 000; do
+    state="unrouted-$ping"; [ "$ping" = "000" ] && state="unrouted-no-response"
+    S15P="$WORK/s15-ping-$ping"; make_stubs "$S15P/bin" 200
+    PING_HTTP="$ping" MCP_HTTP=404 CURL_LOG="$S15P/curl.log" run_verify "$SCRIPT_UNDER_TEST" "$S15P/bin" "$S15P"
+    check "ping $ping, MCP 404: exited 1 (a 404 proves nothing)" 1 "$(cat "$S15P/status")"
+    check "ping $ping: stderr names state $state" 1 \
+        "$(grep -c "FATAL: MCP endpoint check failed (state: $state)" "$S15P/stderr")"
+    check "ping $ping: the MCP endpoint is never reported off" 0 "$(grep -c 'the MCP endpoint is off' "$S15P/stdout")"
+    check "ping $ping: not reported as verified" 0 "$(grep -c 'Site verified' "$S15P/stdout")"
+done
 check "the probe runs only after the site answers" 0 \
     "$(grep -c '/api/v2/mcp' "$WORK/s1/stdout" "$WORK/s1/stderr" | awk -F: '{s+=$2} END {print s}')"
 echo

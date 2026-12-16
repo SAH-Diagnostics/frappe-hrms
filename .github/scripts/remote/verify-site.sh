@@ -228,9 +228,19 @@ SH
 # it on during migrate; docker/configure_mcp.py switches it off at boot but only warns when that
 # fails, so the ERP still comes up. This asks the site the question that matters, through the same
 # URL as the health check: the endpoint must answer 404, which is also what a Frappe without the
-# endpoint answers. Any other code, a sign-in demand included, means it is on.
+# endpoint answers. Any other code, a sign-in demand included, means it is on: v16.65.0 answers an
+# unsigned POST with 401. A 404 only counts once /api/v2/method/ping answers 200 through the same
+# prefix; if the API is not routed at all, every path is a 404 and proves nothing.
 check_mcp_off() {
-    local code
+    local ping code
+    ping="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST "${HEALTHCHECK_URL%/}/api/v2/method/ping" 2>/dev/null)" || ping="no-response"
+    [[ "$ping" =~ ^[0-9]{3}$ ]] || ping="no-response"
+    if [ "$ping" != "200" ]; then
+        echo "FATAL: MCP endpoint check failed (state: unrouted-${ping})." >&2
+        echo "/api/v2/method/ping answered ${ping}, not 200, so the API is not reachable through this" >&2
+        echo "URL and a 404 on /api/v2/mcp would prove nothing." >&2
+        return 1
+    fi
     code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST "${HEALTHCHECK_URL%/}/api/v2/mcp" 2>/dev/null)" || code="no-response"
     [[ "$code" =~ ^[0-9]{3}$ ]] || code="no-response"
     if [ "$code" = "404" ]; then
