@@ -38,6 +38,13 @@ cd "$DEPLOY_DIR" || { echo "FATAL: $DEPLOY_DIR is not accessible." >&2; exit 1; 
 
 COMPOSE=(sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE")
 
+# Every docker call below runs under `timeout`. The production deploy of 16 Dec 2026 hung for two
+# hours with nothing to show for it: nothing here bounded a call into a container that had stopped
+# answering. A call that runs out of time counts as "unreachable" and fails its check, so the
+# deploy goes red in minutes and still saves the container logs. EXEC_TIMEOUT is in seconds.
+EXEC_TIMEOUT="${EXEC_TIMEOUT:-120}"
+bounded() { timeout -k 10 "$EXEC_TIMEOUT" "$@"; }
+
 # A site that answers can still be one deploy away from losing its data: stored secrets are
 # encrypted with site_config's encryption_key, and site_config only survives the next
 # `compose down` when the site directory is the frappe-site-data volume mounted in place.
@@ -47,7 +54,7 @@ COMPOSE=(sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE")
 # Prints one state word; never the key. SITE_DIR and MOUNTINFO are overridable for the tests.
 check_site_persistence() {
     local state
-    state="$("${COMPOSE[@]}" exec -T frappe python3 - 2>/dev/null <<'PERSIST_PY'
+    state="$(bounded "${COMPOSE[@]}" exec -T frappe python3 - 2>/dev/null <<'PERSIST_PY'
 import json, os
 site_dir = os.environ.get("SITE_DIR") or "/home/frappe/frappe-bench/sites/" + os.environ.get("SITE_NAME", "")
 mountinfo = os.environ.get("MOUNTINFO") or "/proc/self/mountinfo"
@@ -98,7 +105,7 @@ SCHEDULER_TIMEOUT="${SCHEDULER_TIMEOUT:-600}"
 SCHEDULER_INTERVAL="${SCHEDULER_INTERVAL:-30}"
 SCHEDULER_PAUSED=0
 scheduler_state() { # $1 = container start time (UTC, RFC 3339)
-    "${COMPOSE[@]}" exec -T -e VERIFY_BASELINE="$1" -w /home/frappe/frappe-bench/sites frappe \
+    bounded "${COMPOSE[@]}" exec -T -e VERIFY_BASELINE="$1" -w /home/frappe/frappe-bench/sites frappe \
         /home/frappe/frappe-bench/env/bin/python - 2>/dev/null <<'SCHED_PY'
 import datetime, os
 site = os.environ.get("SITE_NAME", "")
@@ -133,7 +140,7 @@ SCHED_PY
 
 check_scheduler() {
     local started state elapsed=0 attempt=0
-    started="$(sudo docker inspect -f '{{.State.StartedAt}}' "$("${COMPOSE[@]}" ps -q frappe 2>/dev/null)" 2>/dev/null)" || started=""
+    started="$(bounded sudo docker inspect -f '{{.State.StartedAt}}' "$(bounded "${COMPOSE[@]}" ps -q frappe 2>/dev/null)" 2>/dev/null)" || started=""
     if [ -z "$started" ]; then
         echo "FATAL: scheduler check failed (state: no-container)." >&2
         return 1
@@ -192,7 +199,7 @@ check_scheduler() {
 # Prints one state word: job:cron:bucket, or "off".
 check_files_backup() {
     local state
-    state="$(sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" exec -T frappe bash -s 2>/dev/null <<'SH'
+    state="$(bounded "${COMPOSE[@]}" exec -T frappe bash -s 2>/dev/null <<'SH'
 [ "$(printenv FILES_BACK_UP_HOURS)" = "off" ] && { echo off; exit 0; }
 job=missing
 cron=stopped
@@ -295,9 +302,9 @@ if sudo install -d -m 700 "$FAILURE_LOG_DIR" \
     {
         echo "=== $(date -u +'%Y-%m-%dT%H:%M:%SZ') verify-site failure: $HEALTHCHECK_URL ==="
         echo "=== Container status ==="
-        sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" ps 2>&1 || true
+        bounded sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" ps 2>&1 || true
         echo "=== Last 100 log lines ==="
-        sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" logs --tail=100 2>&1 || true
+        bounded sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" logs --tail=100 2>&1 || true
     } | sudo tee "$FAILURE_LOG" >/dev/null || true
     sudo chmod 600 "$FAILURE_LOG" || true
     echo "Container status and logs saved on the box to $FAILURE_LOG (root-only)." >&2

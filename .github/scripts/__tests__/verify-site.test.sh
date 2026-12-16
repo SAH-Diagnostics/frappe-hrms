@@ -31,6 +31,10 @@
 # Frappe patch switches the MCP endpoint on during migrate. The 404 counts only when
 # /api/v2/method/ping answers 200 through the same prefix. T16 pins the script before the check.
 #
+# T17-T18: every docker call runs under `timeout`, so a container that stops answering fails the
+# check in minutes instead of hanging the deploy (16 Dec 2026: two hours). T18 runs the script from
+# before the bound against the same hung container and shows it waits until it is killed.
+#
 # Run:  bash .github/scripts/__tests__/verify-site.test.sh
 # Exit: 0 = all pass, 1 = a failure
 
@@ -73,6 +77,11 @@ STUB
 # The persistence check execs python3 in the container, the scheduler check execs the bench's
 # env python, and the files backup check execs bash; answer each with the scenario's state.
 echo "$*" >> "${DOCKER_LOG:-/dev/null}"
+# HANG_ON = the program an exec runs (python3, /env/bin/python, bash): that call never returns,
+# like a wedged container.
+if [ -n "${HANG_ON:-}" ] && [[ " $* " == *" exec "*"$HANG_ON "* ]]; then
+    exec sleep "${HANG_SECONDS:-600}"
+fi
 case " $* " in
     *" ps -q frappe "*)
         echo cid123
@@ -569,6 +578,55 @@ if git -C "$SCRIPT_DIR" show "$PRE_MCP_REF:.github/scripts/remote/verify-site.sh
     check "pre-check script exits 0 with the MCP endpoint on -- T15 detects the gap" 0 "$(cat "$S16/status")"
 else
     fail "could not read $PRE_MCP_REF:.github/scripts/remote/verify-site.sh -- the control did not run (fetch full history)"
+fi
+echo
+
+# T17 — a docker call that never returns is cut off and fails its check.
+echo "T17: a hung docker exec is cut off by EXEC_TIMEOUT and fails the deploy"
+for hang in python3 /env/bin/python bash; do
+    case "$hang" in
+        python3) want="site persistence check failed (state: unreachable)" ;;
+        /env/bin/python) want="scheduler check failed (state: unreachable)" ;;
+        bash) want="files backup check failed (state: unreachable)" ;;
+    esac
+    S17="$WORK/s17-${hang//\//_}"; make_stubs "$S17/bin" 200
+    mkdir -p "$S17/deploy"
+    t0=$SECONDS
+    # The outer timeout only keeps a regression from hanging this suite; it reads as exit 124.
+    PATH="$S17/bin:$PATH" FAILURE_LOG_DIR="$S17/var-log" SCHEDULER_TIMEOUT=0 SCHEDULER_INTERVAL=0 \
+        EXEC_TIMEOUT=1 HANG_ON="$hang" HANG_SECONDS=30 \
+        timeout 20 bash "$SCRIPT_UNDER_TEST" "$S17/deploy" docker-compose.yml http://localhost:8000 2 1 \
+        > "$S17/stdout" 2> "$S17/stderr"
+    echo $? > "$S17/status"
+    took=$((SECONDS - t0))
+    check "hang in $hang: exited 1" 1 "$(cat "$S17/status")"
+    check "hang in $hang: stderr says $want" 1 "$(grep -cF "FATAL: $want" "$S17/stderr")"
+    check "hang in $hang: gave up within 15s (took ${took}s)" yes "$([ "$took" -le 15 ] && echo yes || echo no)"
+    check "hang in $hang: not reported as verified" 0 "$(grep -c 'Site verified' "$S17/stdout")"
+done
+# Every docker call is bounded: no line outside comments and echo calls runs docker without it.
+check "every docker call in the script goes through bounded" 0 \
+    "$(grep -vE '^[[:space:]]*(#|echo )' "$SCRIPT_UNDER_TEST" | grep -E 'docker |"\$\{COMPOSE\[@\]\}"' \
+        | grep -v '^COMPOSE=' | grep -vc 'bounded ')"
+# shellcheck disable=SC2016
+nested='"$(bounded "${COMPOSE[@]}" ps -q frappe 2>/dev/null)"'
+check "a nested docker call is bounded too (inspect wraps ps)" 1 \
+    "$(grep -F 'bounded sudo docker inspect' "$SCRIPT_UNDER_TEST" | grep -cF "$nested")"
+echo
+
+# T18 — anti-vacuity: the script before the bound waits on the same hung container.
+echo "T18: the pre-bound script hangs on a wedged container (anti-vacuity control)"
+PRE_BOUND_REF="399e65257432111abe85a28b3dfaa00720e1bf8c"
+BASE18="$WORK/pre-bound-verify-site.sh"
+if git -C "$SCRIPT_DIR" show "$PRE_BOUND_REF:.github/scripts/remote/verify-site.sh" > "$BASE18" 2>/dev/null; then
+    S18="$WORK/s18"; make_stubs "$S18/bin" 200
+    mkdir -p "$S18/deploy"
+    PATH="$S18/bin:$PATH" FAILURE_LOG_DIR="$S18/var-log" HANG_ON=python3 HANG_SECONDS=15 \
+        timeout 8 bash "$BASE18" "$S18/deploy" docker-compose.yml http://localhost:8000 2 1 \
+        > "$S18/stdout" 2> "$S18/stderr"
+    check "pre-bound script is still waiting after 8s -- T17 detects the gap" 124 "$?"
+else
+    fail "could not read $PRE_BOUND_REF:.github/scripts/remote/verify-site.sh -- the control did not run (fetch full history)"
 fi
 echo
 
