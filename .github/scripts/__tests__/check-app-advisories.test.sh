@@ -344,7 +344,10 @@ cat > "$TMP/fx-bare/frappe-frappe.json" <<'EOF'
     "vulnerabilities": [ { "package": { "ecosystem": "pip", "name": "frappe" }, "vulnerable_version_range": "16.11.0" } ] }
 ]
 EOF
-run_check "$REAL_INIT" "$TMP/fx-bare"
+# A fixed pin set, not $REAL_INIT: the exact-hit control names one version, so calibrating it
+# against the real pin made it stop matching at the first bump (the T3 rot, again).
+make_init v16.35.0 v16.36.0 v16.20.0 "$TMP/exact.sh"
+run_check "$TMP/exact.sh" "$TMP/fx-bare"
 if has_finding GHSA-0000-exact-hit; then ok "a bare '16.35.0' range matches the pin v16.35.0"; else bad "a bare exact-version range did not match an identical pin"; fi
 if has_finding GHSA-0000-exact-miss; then bad "a bare '16.11.0' range matched pin v16.35.0"; else ok "a bare '16.11.0' range does not match v16.35.0"; fi
 if grep -q '"unparsedRange": true' <<<"$OUT"; then bad "an exact-version range is still being treated as unparseable"; else ok "and neither is escalated as an unparsed range"; fi

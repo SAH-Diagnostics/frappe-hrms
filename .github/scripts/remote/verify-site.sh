@@ -224,6 +224,36 @@ SH
     return 1
 }
 
+# Frappe's MCP endpoint lets AI clients read the site as a signed-in user. A Frappe patch switches
+# it on during migrate; docker/configure_mcp.py switches it off at boot but only warns when that
+# fails, so the ERP still comes up. This asks the site the question that matters, through the same
+# URL as the health check: the endpoint must answer 404, which is also what a Frappe without the
+# endpoint answers. Any other code, a sign-in demand included, means it is on: v16.65.0 answers an
+# unsigned POST with 401. A 404 only counts once /api/v2/method/ping answers 200 through the same
+# prefix; if the API is not routed at all, every path is a 404 and proves nothing.
+check_mcp_off() {
+    local ping code
+    ping="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST "${HEALTHCHECK_URL%/}/api/v2/method/ping" 2>/dev/null)" || ping="no-response"
+    [[ "$ping" =~ ^[0-9]{3}$ ]] || ping="no-response"
+    if [ "$ping" != "200" ]; then
+        echo "FATAL: MCP endpoint check failed (state: unrouted-${ping})." >&2
+        echo "/api/v2/method/ping answered ${ping}, not 200, so the API is not reachable through this" >&2
+        echo "URL and a 404 on /api/v2/mcp would prove nothing." >&2
+        return 1
+    fi
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST "${HEALTHCHECK_URL%/}/api/v2/mcp" 2>/dev/null)" || code="no-response"
+    [[ "$code" =~ ^[0-9]{3}$ ]] || code="no-response"
+    if [ "$code" = "404" ]; then
+        echo "✓ the MCP endpoint is off (/api/v2/mcp answers 404)"
+        return 0
+    fi
+    echo "FATAL: MCP endpoint check failed (state: ${code})." >&2
+    echo "Expected /api/v2/mcp to answer 404. Frappe's migrate switches the endpoint on and" >&2
+    echo "docker/configure_mcp.py switches it off at boot; the container's boot log says why it did" >&2
+    echo "not (look for 'MCP policy'). Until then, AI clients can read the site as a signed-in user." >&2
+    return 1
+}
+
 echo "=== Verifying site at $HEALTHCHECK_URL (up to ${TIMEOUT_SECONDS}s) ==="
 
 elapsed=0
@@ -239,6 +269,7 @@ while [ "$elapsed" -lt "$TIMEOUT_SECONDS" ]; do
             check_site_persistence || exit 1
             check_scheduler || exit 1
             check_files_backup || exit 1
+            check_mcp_off || exit 1
             echo "=== Site verified ==="
             # Repeated as the last line: a hold that is never lifted is the original incident.
             [ "$SCHEDULER_PAUSED" = 1 ] && echo "WARNING: the scheduler is still PAUSED -- unset pause_scheduler / maintenance_mode."
