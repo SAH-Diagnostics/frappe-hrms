@@ -5,6 +5,8 @@
 #     (keeps `ubuntu` for CI/browser SSH and the user_data named admins working)
 #   - nftables table inet sah_host_fw, input policy drop (stacks with the deploy's ufw)
 #   - unattended-upgrades, security origins only, no automatic reboot
+#   - systemd-networkd drop-in: the uplink keeps its DHCP address if networkd fails the link
+#     (staging went offline for 18 hours on 16 Dec 2026 when the unrenewed lease expired)
 # See docker/host/README.md for the runbook.
 #
 # mode=verify  read-only: the evidence report, plus the plan an apply would carry out.
