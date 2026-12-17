@@ -124,6 +124,76 @@ Conf libssl3 (3.0.2-0ubuntu1.18 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-s
   check "no pending updates reads 'none'" [ "$(summarise_pending '')" = "pending security updates: none" ]
   check "verify prints the kernel only through detail()" bash -c '! grep -nE "^[[:space:]]*echo .*uname -r" "$1"' _ "$HARDEN"
 
+  # networkd keep-DHCP (staging outage, 16 Dec 2026): the uplink's lease must never expire.
+  local nd
+  nd=$(render_networkd_dropin)
+  check "networkd drop-in sets KeepConfiguration=dhcp under [Network]" \
+    bash -c 'grep -qx "\[Network\]" <<<"$1" && grep -qx "KeepConfiguration=dhcp" <<<"$1"' _ "$nd"
+  check "networkd drop-in sets nothing else" [ "$(grep -vcE '^(#|\[Network\]$|KeepConfiguration=dhcp$)' <<<"$nd")" = 0 ]
+  check "default_route_dev reads the device" [ "$(default_route_dev <<<'default via 172.26.0.1 dev ens5 proto dhcp src 172.26.9.11 metric 100')" = ens5 ]
+  local status='● 2: ens5
+                     Link File: /usr/lib/systemd/network/99-default.link
+                  Network File: /run/systemd/network/10-netplan-ens5.network
+                         State: routable (configured)'
+  check "network_file_from_status reads the .network file" \
+    [ "$(network_file_from_status <<<"$status")" = /run/systemd/network/10-netplan-ens5.network ]
+  check "link_state_from_status reads the state" [ "$(link_state_from_status <<<"$status")" = "routable (configured)" ]
+  local addr_dyn='2: ens5: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9001 qdisc mq state UP group default qlen 1000
+    altname enp0s5
+    inet 172.26.9.11/20 metric 100 brd 172.26.15.255 scope global dynamic ens5
+       valid_lft 2843sec preferred_lft 2843sec'
+  local addr_kept
+  addr_kept=$(sed 's/ dynamic//; s/valid_lft 2843sec preferred_lft 2843sec/valid_lft forever preferred_lft forever/' <<<"$addr_dyn")
+  check "ipv4_valid_lifetimes: a leased address expires" [ "$(ipv4_valid_lifetimes <<<"$addr_dyn")" = 2843sec ]
+  check "ipv4_valid_lifetimes: a kept address is forever" [ "$(ipv4_valid_lifetimes <<<"$addr_kept")" = forever ]
+  check "ipv4_valid_lifetimes never prints the address" bash -c '! grep -q 172 <<<"$1"' _ "$(ipv4_valid_lifetimes <<<"$addr_dyn")"
+
+  local ntmp
+  ntmp=$(mktemp -d)
+  NETWORKD_DIR="$ntmp/etc-network"
+  STUB_ADDR=$addr_dyn STUB_STATUS=$status
+  ip() {
+    case "$*" in
+      "-4 route show default") echo 'default via 172.26.0.1 dev ens5 proto dhcp src 172.26.9.11 metric 100' ;;
+      "-4 addr show dev ens5") echo "$STUB_ADDR" ;;
+    esac
+  }
+  networkctl() { [ "$1" = status ] && echo "$STUB_STATUS"; }
+  check "resolve_networkd finds the uplink and its .network file" resolve_networkd
+  check "  ...drop-in goes beside netplan's file, in /etc" \
+    [ "$NETWORKD_DROPIN" = "$NETWORKD_DIR/10-netplan-ens5.network.d/50-sah-keep-dhcp.conf" ]
+  STUB_STATUS=$(sed 's|Network File: .*|Network File: n/a|' <<<"$status")
+  if resolve_networkd; then not_ok "resolve_networkd accepted 'Network File: n/a'"; else ok "resolve_networkd refuses 'Network File: n/a'"; fi
+  STUB_STATUS=$status
+  local vout
+  DRIFT=0
+  vout=$(verify_network 2>&1; echo "DRIFT=$DRIFT")
+  check "verify_network: no drop-in and a leased address -> drift" \
+    bash -c 'grep -q "DRIFT=1" <<<"$1" && grep -q "drop-in missing" <<<"$1" && grep -q "still expires" <<<"$1"' _ "$vout"
+  render_networkd_dropin | install_content 644 "$NETWORKD_DROPIN"
+  STUB_ADDR=$addr_kept
+  DRIFT=0
+  vout=$(verify_network 2>&1; echo "DRIFT=$DRIFT")
+  check "verify_network: drop-in present and the address kept -> OK" bash -c 'grep -q "DRIFT=0" <<<"$1"' _ "$vout"
+  check "  ...prints no IPv4 address" bash -c '! grep -qE "([0-9]{1,3}\.){3}[0-9]{1,3}" <<<"$1"' _ "$vout"
+  STUB_STATUS=$(sed 's/routable (configured)/routable (failed)/' <<<"$status")
+  DRIFT=0
+  vout=$(verify_network 2>&1; echo "DRIFT=$DRIFT")
+  check "verify_network: a failed link -> drift (no lease renewals)" \
+    bash -c 'grep -q "DRIFT=1" <<<"$1" && grep -q "no longer renews" <<<"$1"' _ "$vout"
+  unset -f ip networkctl
+  rm -rf "$ntmp"
+  NETWORKD_DIR=/etc/systemd/network
+
+  local rbn
+  rbn=$(render_rollback_script)
+  check "rollback removes the networkd drop-in and reloads networkd" \
+    bash -c 'grep -qxF "rm -f /etc/systemd/network/*.network.d/50-sah-keep-dhcp.conf" <<<"$1" && grep -qx "networkctl reload 2>/dev/null || true" <<<"$1"' _ "$rbn"
+  check "apply finds the uplink before it arms the dead-man" \
+    bash -c 'body=$(sed -n "/^cmd_apply() {/,/^}/p" "$1"); r=$(grep -n "resolve_networkd" <<<"$body" | cut -d: -f1); a=$(grep -n "arm_rollback" <<<"$body" | cut -d: -f1); [ -n "$r" ] && [ -n "$a" ] && [ "$r" -lt "$a" ]' _ "$HARDEN"
+  check "apply changes networkd only after the dead-man is armed" \
+    bash -c 'body=$(sed -n "/^cmd_apply() {/,/^}/p" "$1"); a=$(grep -n "arm_rollback" <<<"$body" | cut -d: -f1); n=$(grep -n "apply_networkd" <<<"$body" | cut -d: -f1); [ -n "$n" ] && [ "$a" -lt "$n" ]' _ "$HARDEN"
+
   # The dispatch workflow: same supply-chain and credential rules as the deploy workflows.
   local wf="$SCRIPT_DIR/../../.github/workflows/harden-lightsail-host.yml"
   local uses pinned
@@ -211,6 +281,13 @@ S=/tmp/sysd; unit=""; for a; do case "$a" in --unit=*) unit=${a#--unit=} ;; esac
 shift $(( $# - 2 )); echo "$1 $2" > $S/armed-cmd; touch "$S/$unit.timer.active"; echo "Running timer as unit: $unit.timer"
 EOS
   printf '#!/bin/bash\ntrue\n' >/usr/local/stub/logger
+  # No systemd-networkd in the container: report the default-route link as netplan-managed.
+  cat >/usr/local/stub/networkctl <<'EOS'
+#!/bin/bash
+echo "networkctl $*" >>/tmp/sysd/calls
+[ "$1" = status ] && printf '  Network File: /run/systemd/network/10-netplan-%s.network\n         State: routable (configured)\n' "$2"
+true
+EOS
   chmod +x /usr/local/stub/*
   export PATH="/usr/local/stub:$PATH"
   touch /tmp/sysd/ssh.active /tmp/sysd/apt-daily.timer.active /tmp/sysd/apt-daily.timer.enabled
@@ -260,6 +337,7 @@ EOS
   check "  ...boot unit written but not yet enabled" bash -c '[ -f /etc/systemd/system/sah-host-fw.service ] && [ ! -e /tmp/sysd/sah-host-fw.service.enabled ]'
   check "  ...apt-config: security-only origins, no reboot" bash -c 'apt-config dump | grep "^Unattended-Upgrade::Allowed-Origins:: " | grep -qv -- -security && exit 1; apt-config dump | grep -qx "Unattended-Upgrade::Automatic-Reboot \"false\";"'
   check "  ...never started/enabled/reloaded nftables.service" bash -c '! grep -E "systemctl (enable|disable|start|stop|restart|reload|mask).*nftables" /tmp/sysd/calls'
+  check "  ...wrote the networkd keep-DHCP drop-in and reloaded networkd" bash -c 'ls /etc/systemd/network/10-netplan-*.network.d/50-sah-keep-dhcp.conf >/dev/null 2>&1 && grep -qx "networkctl reload" /tmp/sysd/calls'
 
   if [ "$UFW_ACTIVE" = 1 ]; then
     check "  ...ufw still active with its own chains" bash -c 'ufw status | grep -q "^Status: active" && iptables -S ufw-user-input | grep -q "dport 443"'
@@ -279,6 +357,7 @@ EOS
   check "dead-man: table deleted" bash -c '! nft list table inet sah_host_fw >/dev/null 2>&1'
   check "dead-man: our drop-in removed, user_data 99- kept" bash -c '[ ! -e /etc/ssh/sshd_config.d/01-sah-hardening.conf ] && [ -e /etc/ssh/sshd_config.d/99-vc651-hardening.conf ]'
   check "dead-man: Docker nat table still intact" bash -c 'iptables -t nat -S DOCKER >/dev/null 2>&1'
+  check "dead-man: networkd drop-in removed" bash -c '! ls /etc/systemd/network/*.network.d/50-sah-keep-dhcp.conf >/dev/null 2>&1'
   rm -f /tmp/sysd/sah-harden-rollback.timer.active # a fired transient timer is gone
   $H --disarm >/tmp/dis 2>&1
   rc=$?
@@ -317,7 +396,7 @@ EOS
   touch /var/lib/apt/periodic/unattended-upgrades-stamp
 
   $H --rollback >/dev/null 2>&1
-  check "--rollback removes table and drop-in" bash -c '! nft list table inet sah_host_fw >/dev/null 2>&1 && [ ! -e /etc/ssh/sshd_config.d/01-sah-hardening.conf ] && [ ! -e /tmp/sysd/sah-host-fw.service.enabled ]'
+  check "--rollback removes table and drop-ins" bash -c '! nft list table inet sah_host_fw >/dev/null 2>&1 && [ ! -e /etc/ssh/sshd_config.d/01-sah-hardening.conf ] && [ ! -e /tmp/sysd/sah-host-fw.service.enabled ] && ! ls /etc/systemd/network/*.network.d/50-sah-keep-dhcp.conf >/dev/null 2>&1'
 
   echo "--- sample: final verify evidence (container) ---"
   sed -n '1,200p' /tmp/vfinal
