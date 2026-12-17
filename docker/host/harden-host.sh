@@ -309,6 +309,7 @@ ipv4_valid_lifetimes() {
 # Sets UPLINK (the link with the IPv4 default route), NETWORK_FILE (the .network file
 # systemd-networkd applies to it) and NETWORKD_DROPIN. Returns 1 when either is unknown.
 resolve_networkd() {
+  UPLINK="" NETWORK_FILE="" NETWORKD_DROPIN=""
   UPLINK=$(ip -4 route show default 2>/dev/null | default_route_dev || true)
   [ -n "$UPLINK" ] || return 1
   NETWORK_FILE=$(networkctl status "$UPLINK" --no-pager 2>/dev/null | network_file_from_status || true)

@@ -170,7 +170,13 @@ Conf libssl3 (3.0.2-0ubuntu1.18 Ubuntu:22.04/jammy-updates, Ubuntu:22.04/jammy-s
   vout=$(verify_network 2>&1; echo "DRIFT=$DRIFT")
   check "verify_network: no drop-in and a leased address -> drift" \
     bash -c 'grep -q "DRIFT=1" <<<"$1" && grep -q "drop-in missing" <<<"$1" && grep -q "still expires" <<<"$1"' _ "$vout"
-  render_networkd_dropin | install_content 644 "$NETWORKD_DROPIN"
+  # Guarded: against an older script NETWORKD_DROPIN is empty and install_content would write
+  # its temp file into the working directory.
+  resolve_networkd
+  if [ -n "$NETWORKD_DROPIN" ]; then render_networkd_dropin | install_content 644 "$NETWORKD_DROPIN"; fi
+  check "a failed resolve leaves no stale drop-in path" bash -c '
+    HARDEN_HOST_NO_MAIN=1 source "$1"; set +e
+    NETWORKD_DROPIN=/stale/path; ip() { :; }; resolve_networkd; [ -z "$NETWORKD_DROPIN" ]' _ "$HARDEN"
   STUB_ADDR=$addr_kept
   DRIFT=0
   vout=$(verify_network 2>&1; echo "DRIFT=$DRIFT")
