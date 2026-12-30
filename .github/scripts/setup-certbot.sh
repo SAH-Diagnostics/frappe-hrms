@@ -28,12 +28,14 @@ SSH_KEY_PATH="${6:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Setting up SSL certificate with Certbot on $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$LIGHTSAIL_PORT"
 echo "  Domain: $CERTBOT_DOMAIN"
 echo "  Email: $CERTBOT_EMAIL"
 
 # SSH into instance and setup SSL certificate
-ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
+ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
 set -e
 
 echo "=== Checking existing certificates ==="

@@ -30,13 +30,15 @@ SSH_KEY_PATH="${7:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Setting up backup cron job on $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$LIGHTSAIL_PORT"
 echo "  Site URL: $SITE_URL"
 echo "  Bucket: $BUCKET_NAME"
 echo "  Backup Frequency: Every $FILES_BACK_UP_HOURS hours"
 
 # SSH into instance and setup backup cron job
-ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
+ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
 set -e
 
 echo "=== Creating backup script directory ==="

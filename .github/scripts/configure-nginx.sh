@@ -30,6 +30,8 @@ SSH_KEY_PATH="${7:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Configuring Nginx on $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$LIGHTSAIL_PORT"
 echo "  Site Name: $SITE_NAME"
 echo "  Domain: $CERTBOT_DOMAIN"
@@ -54,7 +56,7 @@ echo "=== Copying nginx config to instance ==="
     "$SSH_KEY_PATH"
 
 # SSH into instance and configure nginx
-ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
+ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
 set -e
 
 VHOST=/etc/nginx/sites-available/$SITE_NAME

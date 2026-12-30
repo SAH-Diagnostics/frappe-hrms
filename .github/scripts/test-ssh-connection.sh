@@ -24,6 +24,8 @@ SSH_KEY_PATH="${4:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Testing SSH connection to $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$LIGHTSAIL_PORT..."
 
 # Verify SSH key exists
@@ -33,7 +35,7 @@ if [ ! -f "$SSH_KEY_PATH" ]; then
 fi
 
 # Execute test command
-if ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "echo 'SSH Connection successful'" 2>&1; then
+if ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "echo 'SSH Connection successful'" 2>&1; then
     echo "✓ SSH connection successful"
     echo "Connection details:"
     echo "  User: $LIGHTSAIL_USER"

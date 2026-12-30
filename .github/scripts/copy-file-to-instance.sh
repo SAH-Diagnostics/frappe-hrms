@@ -28,6 +28,8 @@ SSH_KEY_PATH="${6:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Copying file to Lightsail instance..."
 echo "  Source: $LOCAL_FILE"
 echo "  Destination: $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$REMOTE_PATH"
@@ -48,17 +50,17 @@ fi
 # so an old 0644 `.env` would stay 0644; a fresh file takes the source's mode (0600 for the
 # generated env file). This matters when a later deploy step aborts before the file is
 # moved and chmod'ed into place.
-if ! ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "rm -f -- '$REMOTE_PATH'"; then
+if ! ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "rm -f -- '$REMOTE_PATH'"; then
     echo "Error: Failed to clear existing remote file"
     exit 1
 fi
 
 # Use SCP to copy file
-if scp -i "$SSH_KEY_PATH" -P "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LOCAL_FILE" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST:$REMOTE_PATH" 2>&1; then
+if scp -i "$SSH_KEY_PATH" -P "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LOCAL_FILE" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST:$REMOTE_PATH" 2>&1; then
     echo "✓ File copied successfully"
     
     # Verify file was copied successfully by checking remote file
-    if ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "test -f $REMOTE_PATH" 2>/dev/null; then
+    if ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "test -f $REMOTE_PATH" 2>/dev/null; then
         echo "✓ File verified on remote instance"
         exit 0
     else

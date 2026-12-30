@@ -32,7 +32,7 @@ Pending security updates and a required reboot are warnings, not failures. Kerne
 
 ## Apply (maintenance window)
 
-1. Pick a window with no merge to `main`. A prod deploy rewrites the same Lightsail SSH rule, and doing that during an apply can drop this run's /32. The fresh-connection check then fails and the rollback fires: safe, but the apply is lost.
+1. Pick a quiet window. Production deploys, nginx runs and this workflow share a concurrency group, because they rewrite the same Lightsail SSH rule: a merge to `main` during an apply waits for it, and an apply started during a deploy waits for the deploy.
 2. Run `mode = verify` first and read the plan.
 3. Run `mode = apply`. The workflow then:
    1. runs `--apply`, which arms a dead-man (`systemd-run --on-active=300`, unit `sah-harden-rollback`) **before** changing anything, then writes the sshd drop-in (`sshd -t` before `systemctl reload ssh`), loads the nft table at runtime, and writes the apt config;

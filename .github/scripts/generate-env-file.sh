@@ -123,8 +123,8 @@ done
 echo "FILES_BACK_UP_HOURS=${SECRETS_MAP[FILES_BACK_UP_HOURS]:-1}" >> "$OUTPUT_ENV_FILE"
 
 # The frappe container logs to the host journal (docker/docker-compose.yml), so its boot log
-# survives the container being removed or recreated. deploy-docker-app.sh checks the host has
-# journald before it takes the running stack down.
+# survives the container being removed or recreated. deploy-docker-app.sh first checks
+# that the host has journald and stores it on disk (remote/check-boot-log.sh).
 echo "FRAPPE_LOG_DRIVER=journald" >> "$OUTPUT_ENV_FILE"
 
 # Map DATABASE_* variables to DB_* for docker-compose compatibility

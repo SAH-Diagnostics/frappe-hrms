@@ -24,10 +24,12 @@ SSH_KEY_PATH="${4:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Installing Docker and Docker Compose on $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$LIGHTSAIL_PORT"
 
 # SSH into instance and install dependencies
-ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
+ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" << EOF
 set -e
 
 echo "=== Installing/verifying Docker ==="
@@ -211,8 +213,13 @@ if [ "\$DOCKER_COMPOSE_INSTALLED" = "false" ]; then
 fi
 
 echo "=== Installing additional dependencies ==="
-# Install nginx and certbot (needed for deployment)
-sudo apt-get install -y nginx certbot python3-certbot-nginx || true
+# Only when missing, and never an upgrade: that would restart nginx on a live box mid-deploy.
+# Deploys therefore do not patch nginx; the host's unattended-upgrades has to.
+if command -v nginx &> /dev/null && sudo certbot plugins 2>/dev/null | grep -q '^\* nginx'; then
+    echo "✓ nginx and certbot are already installed"
+else
+    sudo apt-get install -y --no-upgrade nginx certbot python3-certbot-nginx || true
+fi
 
 echo "✓ All dependencies installed successfully"
 EOF

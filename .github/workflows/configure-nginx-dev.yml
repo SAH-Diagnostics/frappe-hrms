@@ -11,9 +11,19 @@ on:
 permissions:
   contents: read
 
+# One run at a time against this box, shared with every workflow that changes it. `queue: max`:
+# by default GitHub keeps one waiting run and cancels the older one, which could drop a deploy.
+concurrency:
+  group: erp-host-development
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   configure-nginx:
     runs-on: ubuntu-latest
+    # The step limits below are what normally end a stuck run. After this one GitHub allows about
+    # five minutes for the always() steps, and the SSH-access revoke is one of the last.
+    timeout-minutes: 30
     # Same dev credentials and SSH access as deploy-dev.yml, so the same
     # environment gate (secrets, branch policy, required reviewers) must apply.
     environment: development
@@ -59,6 +69,7 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Test SSH connection
+        timeout-minutes: 5
         run: |
           source ${{ github.workspace }}/secrets.env
           .github/scripts/test-ssh-connection.sh \
@@ -74,6 +85,7 @@ jobs:
             "${{ github.workspace }}/nginx.conf"
 
       - name: Setup SSL certificate
+        timeout-minutes: 10
         # Before Configure Nginx: the vhost it installs references this certificate (VC-652).
         run: |
           source ${{ github.workspace }}/secrets.env
@@ -85,6 +97,7 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Configure Nginx
+        timeout-minutes: 5
         run: |
           source ${{ github.workspace }}/secrets.env
           .github/scripts/configure-nginx.sh \
@@ -96,18 +109,20 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Get certificate details
+        timeout-minutes: 1
         if: always()
         run: |
           source ${{ github.workspace }}/secrets.env
-          ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new \
+          timeout 45 ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             "$lightsail_user@$lightsail_host" \
             "sudo certbot certificates" > certificate_details.txt 2>&1 || true
 
       - name: Get nginx status
+        timeout-minutes: 1
         if: always()
         run: |
           source ${{ github.workspace }}/secrets.env
-          ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new \
+          timeout 45 ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             "$lightsail_user@$lightsail_host" \
             "sudo systemctl status nginx --no-pager -l" > nginx_status.txt 2>&1 || true
 
@@ -144,6 +159,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Revoke this runner's SSH access (VC-647)
+        timeout-minutes: 2
         # Not continue-on-error: a runner address left on the SSH rule must turn the run
         # red, not hide behind a green deploy.
         if: always() && env.VC647_RUNNER_CIDR != ''

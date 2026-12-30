@@ -14,9 +14,18 @@ on:
 permissions:
   contents: read
 
+# One run at a time against this box, shared with every workflow that changes it. `queue: max`:
+# by default GitHub keeps one waiting run and cancels the older one, which could drop a deploy.
+concurrency:
+  group: erp-host-staging
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    # Ends a run whose stuck step has no limit of its own. Lower than the step limits added together.
+    timeout-minutes: 60
     # Binds the job to the GitHub environment so environment-scoped secrets, the
     # deployment branch policy and required reviewers apply once they are configured.
     environment: staging
@@ -140,10 +149,10 @@ jobs:
         if: always()
         # Runs after a failed deploy too, when the box may not answer: bounded so the SSH-access
         # revoke below still runs promptly.
-        timeout-minutes: 3
+        timeout-minutes: 1
         run: |
           source ${{ github.workspace }}/secrets.env
-          ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new \
+          timeout 45 ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             "$lightsail_user@$lightsail_host" \
             "cd /opt/app && sudo docker compose ps" > container_status.txt || true
 
@@ -175,6 +184,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Revoke this runner's SSH access (VC-647)
+        timeout-minutes: 2
         # Not continue-on-error: a runner address left on the SSH rule must turn the run
         # red, not hide behind a green deploy.
         if: always() && env.VC647_RUNNER_CIDR != ''
