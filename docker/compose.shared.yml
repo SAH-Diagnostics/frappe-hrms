@@ -1,0 +1,34 @@
+# What both ERP slots share (VC-891): the job queue and the network they reach it on. A release
+# never recreates this project, so a queued job outlives the slot that queued it.
+#
+#   docker compose -f docker/compose.shared.yml up -d --wait
+name: erp-shared
+
+services:
+  queue:
+    # The same pin as docker-compose.yml.
+    image: redis:8.10.2-alpine
+    restart: unless-stopped
+    # Append-only: a restart or a reboot loses at most the last second of queued jobs.
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: journald
+      options:
+        tag: erp
+    volumes:
+      - queue-data:/data
+    networks:
+      - shared
+
+volumes:
+  queue-data:
+    name: erp-queue-data
+
+networks:
+  shared:
+    name: erp-shared

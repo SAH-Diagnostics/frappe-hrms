@@ -1,0 +1,143 @@
+# One ERP slot (VC-891): a release image running next to the other slot. SLOT is blue or green and
+# names the project, so the two never share a container. Start compose.shared.yml first.
+#
+#   docker compose --env-file <slot env file> -f docker/compose.slot.yml up -d --wait
+#
+# That starts the cache and the web server only. Everything that consumes jobs, schedules them or
+# writes to S3 is in the `background` profile, so a slot started without it has no such process.
+# The site already exists: a slot never creates, migrates or restores one (docker/slot.sh).
+name: erp-${SLOT:?SLOT must be blue or green}
+
+x-erp: &erp
+  image: ${ERP_IMAGE:?ERP_IMAGE must name the release image}
+  # The image is copied to the server. A missing one must fail, not be looked up in a registry.
+  pull_policy: never
+  init: true
+  restart: unless-stopped
+  # One tag for both slots: `sudo journalctl CONTAINER_TAG=erp`.
+  logging: &logging
+    driver: journald
+    options:
+      tag: erp
+  # `cache` must resolve to this slot's own Redis, so the cache is on the slot network only.
+  networks:
+    - slot
+    - shared
+  # In place, for the reasons in docker-compose.yml: a real directory, never a symlink (VC-776).
+  volumes:
+    - type: volume
+      source: site-data
+      target: /home/frappe/frappe-bench/sites/${SITE_NAME:?SITE_NAME must be set}
+      volume:
+        subpath: ${SITE_NAME}
+  depends_on:
+    cache:
+      condition: service_healthy
+
+x-environment: &environment
+  SITE_NAME: ${SITE_NAME}
+  DB_HOST: ${DB_HOST:?DB_HOST must be set}
+  DB_PORT: ${DB_PORT:-3306}
+  ENCRYPTION_KEY: ${FRAPPE_ENCRYPTION_KEY:?FRAPPE_ENCRYPTION_KEY must be set}
+  FRAPPE_REDIS_CACHE: redis://cache:6379
+  FRAPPE_REDIS_QUEUE: redis://queue:6379
+
+services:
+  # Not only a cache: Frappe keeps access logs and list settings here until a job saves them, so it
+  # keeps Redis's default snapshot on shutdown. The two app versions must not share it, because it
+  # also holds the asset names of the release that filled it.
+  cache:
+    image: redis:8.10.2-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging: *logging
+    networks:
+      - slot
+
+  web:
+    <<: *erp
+    command: ["bash", "/home/frappe/release/slot.sh", "web"]
+    environment:
+      <<: *environment
+    # Loopback only, like docker-compose.yml (VC-647): nginx on the host is the way in.
+    ports:
+      - 127.0.0.1:${SLOT_PORT:?SLOT_PORT must be set}:8000
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "--max-time", "10", "http://127.0.0.1:8000/api/method/ping"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 180s
+      start_interval: 3s
+
+  worker:
+    <<: *erp
+    profiles: ["background"]
+    command: ["bash", "/home/frappe/release/slot.sh", "worker"]
+    environment:
+      <<: *environment
+    # A worker finishes its job before it stops. Frappe's longest queue allows a job 1500 seconds.
+    stop_grace_period: 26m
+
+  scheduler:
+    <<: *erp
+    profiles: ["background"]
+    command: ["bash", "/home/frappe/release/slot.sh", "scheduler"]
+    environment:
+      <<: *environment
+
+  # Not published: nginx has never proxied /socket.io, and this ticket does not change that.
+  socketio:
+    <<: *erp
+    profiles: ["background"]
+    command: ["bash", "/home/frappe/release/slot.sh", "socketio"]
+    environment:
+      <<: *environment
+
+  files-push:
+    <<: *erp
+    profiles: ["background"]
+    command: ["bash", "/home/frappe/release/slot.sh", "files-push"]
+    environment:
+      <<: *environment
+      BUCKET_NAME: ${BUCKET_NAME:-}
+      BUCKET_ACCESS_KEY_ID: ${BUCKET_ACCESS_KEY_ID:-}
+      BUCKET_SECRET_ACCESS_KEY: ${BUCKET_SECRET_ACCESS_KEY:-}
+      BUCKET_REGION: ${BUCKET_REGION:-eu-west-2}
+      BUCKET_ENDPOINT: ${BUCKET_ENDPOINT:-}
+      FILES_BACK_UP_HOURS: ${FILES_BACK_UP_HOURS:-}
+
+  # Run once per release, not a service: `docker compose ... run --rm configure`.
+  configure:
+    <<: *erp
+    profiles: ["configure"]
+    restart: "no"
+    command: ["bash", "/home/frappe/release/slot.sh", "configure"]
+    environment:
+      <<: *environment
+      SITE_URL: ${SITE_URL:-}
+      FRAPPE_2FA_ENABLED: ${FRAPPE_2FA_ENABLED:-1}
+      FRAPPE_2FA_ROLES: ${FRAPPE_2FA_ROLES:-All}
+      FRAPPE_2FA_ISSUER: ${FRAPPE_2FA_ISSUER:-SAH ERP}
+      FRAPPE_MS_LOGIN_ENABLED: ${FRAPPE_MS_LOGIN_ENABLED:-0}
+      FRAPPE_MS_TENANT_ID: ${FRAPPE_MS_TENANT_ID:-}
+      FRAPPE_MS_CLIENT_ID: ${FRAPPE_MS_CLIENT_ID:-}
+      FRAPPE_MS_CLIENT_SECRET: ${FRAPPE_MS_CLIENT_SECRET:-}
+      FRAPPE_MS_ALLOWED_DOMAINS: ${FRAPPE_MS_ALLOWED_DOMAINS:-}
+      FRAPPE_MS_REQUIRE_MFA: ${FRAPPE_MS_REQUIRE_MFA:-1}
+
+volumes:
+  # Created by docker-compose.yml's project. External: no command on a slot can create or remove it.
+  site-data:
+    external: true
+    name: docker_frappe-site-data
+
+networks:
+  slot:
+  shared:
+    external: true
+    name: erp-shared

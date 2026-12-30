@@ -1,0 +1,11 @@
+# Nothing reaches the image build unless it is listed here, so docker/.env never can.
+*
+!install-aws-cli.sh
+!bucket-env.sh
+!push-to-bucket.sh
+!configure_2fa.py
+!configure_mcp.py
+!configure_microsoft_login.py
+!slot.sh
+!slot_serve.py
+!release_fingerprint.py
