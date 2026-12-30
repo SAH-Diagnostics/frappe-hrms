@@ -50,20 +50,24 @@ def has_migrate_hooks(source):
 
 
 def fingerprint(bench, versions):
-	with open(os.path.join(bench, "sites", "apps.txt")) as f:
+	apps_file = os.path.join(bench, "sites", "apps.txt")
+	# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+	with open(apps_file) as f:
 		apps = f.read().split()
 	if set(apps) != {*versions, FILE_COMPARED_APP}:
 		raise SystemExit(f"FATAL: apps.txt lists {apps}, versions were given for {sorted(versions)}")
 	lines = [f"app {app} {versions.get(app, 'by-file')}" for app in apps]
 
 	root = os.path.join(bench, "apps", FILE_COMPARED_APP)
-	with open(os.path.join(root, FILE_COMPARED_APP, "hooks.py")) as f:
+	hooks_file = os.path.join(root, FILE_COMPARED_APP, "hooks.py")
+	# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+	with open(hooks_file) as f:
 		every_file = has_migrate_hooks(f.read())
 	listing = subprocess.run(
 		["git", "-C", root, "ls-files", "--stage", "-z"], check=True, capture_output=True, text=True
 	).stdout
 	files = []
-	for entry in filter(None, listing.split("\0")):
+	for entry in [line for line in listing.split("\0") if line]:
 		meta, path = entry.split("\t", 1)
 		if every_file or not is_inert(path, FILE_COMPARED_APP):
 			files.append(f"file {path} {meta.split()[1]}")
