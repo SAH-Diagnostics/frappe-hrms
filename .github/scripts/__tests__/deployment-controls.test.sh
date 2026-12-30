@@ -48,10 +48,12 @@
 #       required deploy secret; nothing removes the volume, and the first deploy with it copies
 #       the running container's files in before `compose down` (never its random key)
 #   T18 the ERP exposure monitor runs daily, is read-only, holds no secrets and fails on SSH
-#   T19 a deploy cannot hang and cannot lose the boot log: every deploy-docker-app.sh SSH session has
-#       keepalives and a connect timeout, every workflow step that opens an SSH session to the box
-#       has timeout-minutes, and the frappe
-#       container logs to journald on deployed hosts (checked before the stack goes down)
+#   T19 a run cannot hang and a deploy cannot lose the boot log: every SSH session has keepalives and
+#       a connect timeout; all six SAH workflows have a job limit and a limit on every step that
+#       opens an SSH session; the status steps, credential refresh and SSH-access revoke together
+#       fit the five minutes GitHub leaves a cancelled job;
+#       workflows that change one box share a concurrency group; the frappe container logs to
+#       journald, and check-boot-log.sh stops a deploy to a host that would lose that log
 #
 # REPO_ROOT can be overridden to run the same assertions against another checkout, which is
 # how red-on-base and mutation runs are produced. Nothing here touches a network or AWS.
@@ -828,33 +830,256 @@ echo
 echo "T19: a deploy cannot hang on a dead box, and the frappe boot log outlives the container"
 # 16 Dec 2026: the production deploy lost its SSH session two minutes into verify-site.sh and
 # waited two hours on it; the first boot then crashed, and its log went with the container.
-path="$REPO_ROOT/.github/scripts/deploy-docker-app.sh"
-if require_file T19 "$path"; then
-    opts="$(lf "$path" | awk '/^SSH_OPTS=\(/ { b = 1 } b { print } b && /\)[[:space:]]*$/ { exit }')"
-    for opt in ConnectTimeout=20 ServerAliveInterval=30 ServerAliveCountMax=4 StrictHostKeyChecking=accept-new; do
-        check "T19 deploy-docker-app.sh: SSH_OPTS sets $opt" 1 "$(grep -c -- "-o $opt" <<< "$opts")"
-    done
-    check "T19 deploy-docker-app.sh: every ssh call uses SSH_OPTS (non-vacuous)" 3 \
-        "$(lf "$path" | grep -E '^ssh ' | grep -cF '"${SSH_OPTS[@]}"')"
-    check "T19 deploy-docker-app.sh: no ssh call without SSH_OPTS" 0 \
-        "$(lf "$path" | grep -E '^ssh ' | grep -vcF '"${SSH_OPTS[@]}"')"
-    guard_line="$(lf "$path" | grep -n "FRAPPE_LOG_DRIVER=journald' .*/run/systemd/journal/socket" | head -1 | cut -d: -f1)"
-    down_line="$(lf "$path" | grep -n 'docker compose .* down' | head -1 | cut -d: -f1)"
-    check "T19 deploy-docker-app.sh: the journald check runs before compose down" yes \
-        "$([ -n "$guard_line" ] && [ -n "$down_line" ] && [ "$guard_line" -lt "$down_line" ] && echo yes || echo no)"
-fi
-for wf in deploy-prod.yml deploy-staging.yml deploy-dev.yml; do
+# A continued command on one line, comments dropped, so no check depends on where a line is broken.
+joined() { lf "$1" | grep -v '^[[:space:]]*#' | awk '{ if (sub(/[[:space:]]*\\$/, "")) printf "%s ", $0; else print }'; }
+# An SSH call, as opposed to the word: the command, then an option, a quoted word or a variable.
+export SSH_CALL_RE='(^|[[:space:];|&(])(ssh|scp|rsync)[[:space:]]+[-"$]'
+# ConnectTimeout/ServerAliveInterval/ServerAliveCountMax of each call on stdin, each distinct set
+# once. ssh keeps the first value it is given for an option, so that is the one reported.
+first_ssh_opts() {
+    awk 'function first(key) { return match($0, key "=[^[:space:]]+") ? substr($0, RSTART + length(key) + 1, RLENGTH - length(key) - 1) : "none" }
+        { print first("ConnectTimeout") "/" first("ServerAliveInterval") "/" first("ServerAliveCountMax") }' | sort -u
+}
+ssh_scripts=""
+ssh_script_count=0
+while IFS= read -r path; do
+    calls="$(joined "$path" | grep -E "$SSH_CALL_RE")"
+    [ -n "$calls" ] || continue
+    name="$(basename "$path")"
+    ssh_scripts="$ssh_scripts $name"
+    ssh_script_count=$((ssh_script_count + 1))
+    check "T19 $name: every ssh and scp call has the liveness options" 0 \
+        "$(grep -vcE '"\$\{SSH_(LIVENESS_)?OPTS\[@\]\}"' <<< "$calls")"
+done < <(find "$REPO_ROOT/.github/scripts" -name '*.sh' -not -path '*/__tests__/*' | sort)
+check "T19 scripts that open SSH were found (non-vacuous)" yes "$([ "$ssh_script_count" -ge 8 ] && echo yes || echo "no:$ssh_script_count")"
+
+# The scripts run against stubs that record the arguments ssh and scp really receive: an options
+# array that is never defined expands to nothing and looks fine in the source.
+t19_run="$(mktemp -d)"
+mkdir -p "$t19_run/bin"
+cp -R "$REPO_ROOT/.github/scripts" "$t19_run/scripts"
+chmod +x "$t19_run"/scripts/*.sh
+: > "$t19_run/key"
+: > "$t19_run/file"
+cat > "$t19_run/bin/ssh" <<'STUB'
+#!/usr/bin/env bash
+echo "$(basename "$0") $*" >> "$T19_CALLS"
+[ "$(basename "$0")" = ssh ] || exit 0
+n="$(grep -c '^ssh ' "$T19_CALLS")"
+cat > "$T19_CALLS.stdin.$n"
+[ -z "${T19_SSH_FAILS:-}" ] || exit 1
+STUB
+cp "$t19_run/bin/ssh" "$t19_run/bin/scp"
+chmod +x "$t19_run"/bin/*
+run_script() { # $1 = script, rest = its arguments up to the user; prints the exit status
+    local script="$1" rc=0
+    shift
+    rm -f "$t19_run"/calls*
+    : > "$t19_run/calls"
+    PATH="$t19_run/bin:$PATH" T19_CALLS="$t19_run/calls" \
+        bash "$t19_run/scripts/$script" "$@" > /dev/null 2>&1 < /dev/null || rc=$?
+    echo "$rc"
+}
+for name in $ssh_scripts; do
+    case "$name" in
+        copy-file-to-instance.sh) set -- "$t19_run/file" /tmp/file ;;
+        configure-nginx.sh)       set -- site erp.invalid "$t19_run/file" ;;
+        setup-certbot.sh)         set -- erp.invalid ops@erp.invalid ;;
+        setup-backup-cron.sh)     set -- erp.invalid bucket 1 ;;
+        deploy-docker-app.sh)     set -- https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml ;;
+        *)                        set -- ;;
+    esac
+    if [ "$name" = deploy-docker-app.sh ]; then
+        set -- "$@" u host.invalid 22 staging "$t19_run/key"
+    else
+        set -- "$@" u host.invalid 22 "$t19_run/key"
+    fi
+    run_script "$name" "$@" > /dev/null
+    check "T19 $name: ssh receives ConnectTimeout, ServerAliveInterval and ServerAliveCountMax at run time" 20/30/4 \
+        "$(first_ssh_opts < "$t19_run/calls")"
+done
+
+deploy_args="https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml u host.invalid 22 staging $t19_run/key"
+# shellcheck disable=SC2086
+run_script deploy-docker-app.sh $deploy_args > /dev/null
+check "T19 deploy-docker-app.sh: opens four SSH sessions (non-vacuous)" 4 "$(grep -c '^ssh ' "$t19_run/calls")"
+check "T19 deploy-docker-app.sh: the first session is the boot log check, with the new env file" "yes yes" \
+    "$(cmp -s "$t19_run/calls.stdin.1" "$REPO_ROOT/.github/scripts/remote/check-boot-log.sh" && echo yes || echo no) $(head -1 "$t19_run/calls" | grep -qE 'bash -s -- /home/u/\.env$' && echo yes || echo no)"
+# shellcheck disable=SC2086
+rc="$(T19_SSH_FAILS=1 run_script deploy-docker-app.sh $deploy_args)"
+check "T19 deploy-docker-app.sh: a failed boot log check ends the deploy before anything else runs" "yes 1" \
+    "$([ "$rc" != 0 ] && echo yes || echo no) $(grep -c '^ssh ' "$t19_run/calls")"
+
+# The nginx and certbot install, taken from the script the box would receive.
+run_script install-docker-dependencies.sh u host.invalid 22 "$t19_run/key" > /dev/null
+awk '/^echo "=== Installing additional dependencies ==="/ { b = 1 } b { print } b && /^fi$/ { exit }' \
+    "$t19_run/calls.stdin.1" > "$t19_run/nginx-install.sh"
+nginx_install() { # $1 = nginx present, $2 = certbot plugin present; prints the apt-get call
+    rm -rf "$t19_run/box"
+    mkdir -p "$t19_run/box"
+    ln -s "$(command -v grep)" "$t19_run/box/grep"
+    printf '#!/bin/bash\nexec "$@"\n' > "$t19_run/box/sudo"
+    printf '#!/bin/bash\necho "apt-get $*"\n' > "$t19_run/box/apt-get"
+    [ "$1" = no ] || printf '#!/bin/bash\n' > "$t19_run/box/nginx"
+    printf '#!/bin/bash\necho "* %s"\n' "$([ "$2" = yes ] && echo nginx || echo standalone)" > "$t19_run/box/certbot"
+    chmod +x "$t19_run/box/sudo" "$t19_run/box/apt-get" "$t19_run/box/certbot"
+    [ "$1" = no ] || chmod +x "$t19_run/box/nginx"
+    PATH="$t19_run/box" /bin/bash "$t19_run/nginx-install.sh" 2>&1 | grep '^apt-get'
+}
+apt_call="apt-get install -y --no-upgrade nginx certbot python3-certbot-nginx"
+check "T19 install-docker-dependencies.sh: nginx and certbot present, nothing is installed" "" "$(nginx_install yes yes)"
+check "T19 install-docker-dependencies.sh: nginx missing, installed without upgrades" "$apt_call" "$(nginx_install no yes)"
+check "T19 install-docker-dependencies.sh: certbot plugin missing, installed without upgrades" "$apt_call" "$(nginx_install yes no)"
+rm -rf "$t19_run"
+
+# One line per step that opens an SSH session, itself or through a script: limit|always|bounded|name.
+# bounded: the call is under `timeout 45`, so a slow box cannot turn a good run red.
+ssh_steps() { # $1 = workflow path
+    joined "$1" | awk -v scripts="$ssh_scripts" '
+        function flush() { if (name != "" && opens) print (limit == "" ? 0 : limit) "|" always "|" bounded "|" name }
+        BEGIN { n = split(scripts, script, " "); call = ENVIRON["SSH_CALL_RE"] }
+        /^      - / { flush(); name = $0; sub(/^      - (name: )?/, "", name); opens = 0; limit = ""; always = 0; bounded = 0; next }
+        /^        timeout-minutes:/ { limit = $2 }
+        /^        if:.*always\(\)/ { always = 1 }
+        $0 ~ call { opens = 1; if ($0 ~ /timeout 45 ssh .*\|\| true$/) bounded = 1 }
+        { for (i = 1; i <= n; i++) if (index($0, "/" script[i])) opens = 1 }
+        END { flush() }'
+}
+# One line per step, in order: limit|always|revoke, ssh, cleanup or other.
+step_order() { # $1 = workflow path
+    joined "$1" | awk '
+        function flush() { if (seen) print (limit == "" ? 0 : limit) "|" always "|" kind }
+        BEGIN { call = ENVIRON["SSH_CALL_RE"] }
+        /^      - / { flush(); seen = 1; kind = "other"; limit = ""; always = 0; if ($0 ~ /name: Cleanup/) kind = "cleanup"; next }
+        /^        timeout-minutes:/ { limit = $2 }
+        /^        if:.*always\(\)/ { always = 1 }
+        /lightsail-ssh-access\.sh close/ { kind = "revoke" }
+        kind == "other" && $0 ~ call { kind = "ssh" }
+        /configure-aws-credentials/ && always { kind = "refresh" }
+        END { flush() }'
+}
+for wf in $SAH_WORKFLOWS; do
     path="$WORKFLOW_DIR/$wf"
     require_file T19 "$path" || continue
-    for step in "Test SSH connection" "Install Docker dependencies" "Configure host firewall (VC-647)" \
-        "Transfer environment file" "Deploy application" "Get container status"; do
-        limit="$(lf "$path" | awk -v step="$step" '
-            /^[[:space:]]+- name: / { if (b) exit; name = $0; sub(/^[[:space:]]+- name: /, "", name); b = (name == step); next }
-            b && /^[[:space:]]+timeout-minutes:/ { print $2; exit }
-        ')"
-        check "T19 $wf: \"$step\" has timeout-minutes" yes "$([ -n "$limit" ] && [ "$limit" -gt 0 ] && echo yes || echo no)"
-    done
+    case "$wf" in
+        deploy-*) job_limit=60; ssh_step_count=6 ;;
+        *)        job_limit=30; ssh_step_count=5 ;;
+    esac
+    # Exactly four spaces: a key of the job. A step's own limit sits deeper and must not count.
+    check "T19 $wf: the job has timeout-minutes: $job_limit" "$job_limit" \
+        "$(lf "$path" | awk '/^    timeout-minutes:/ { print $2 }' | tr '\n' ' ' | sed 's/ $//')"
+    steps="$(ssh_steps "$path")"
+    check "T19 $wf: steps that open SSH were found (non-vacuous)" yes \
+        "$([ "$(grep -c . <<< "$steps")" -ge "$ssh_step_count" ] && echo yes || echo no)"
+    check "T19 $wf: every step that opens SSH has timeout-minutes, below the job limit" "" \
+        "$(awk -F'|' -v max="$job_limit" '$1 + 0 < 1 || $1 + 0 >= max { print $4 }' <<< "$steps" | tr '\n' ' ')"
+    check "T19 $wf: a slow status step cannot fail the run (timeout 45 ... || true)" "" \
+        "$(awk -F'|' '$2 == 1 && $3 == 0 { print $4 }' <<< "$steps" | tr '\n' ' ')"
+    order="$(step_order "$path")"
+    check "T19 $wf: one revoke, always(), after the last SSH step and before Cleanup" "1 yes" \
+        "$(awk -F'|' '$3 == "revoke" { n++; at = NR; a = $2 } $3 == "ssh" { s = NR } $3 == "cleanup" { c = NR } END { print n + 0, (a == 1 && s > 0 && at > s && c > at) ? "yes" : "no" }' <<< "$order")"
+    # GitHub ends a cancelled job after five minutes: the status steps, the credential refresh and
+    # the revoke all have to fit, with a minute to spare.
+    check "T19 $wf: always() SSH, refresh and revoke steps are all limited, 4 minutes at most in total" yes \
+        "$(awk -F'|' '$2 == 1 && $3 ~ /^(ssh|refresh|revoke)$/ { n++; t += $1; if ($1 + 0 < 1) bad = 1 } END { print (n >= 2 && !bad && t <= 4) ? "yes" : "no:" t + 0 }' <<< "$order")"
+    check "T19 $wf: every ssh call in the workflow has liveness options" 10/10/3 \
+        "$(joined "$path" | grep -E "$SSH_CALL_RE" | first_ssh_opts)"
+    check "T19 $wf: the revoke runs whenever the opening was made" "        if: always() && env.VC647_RUNNER_CIDR != ''" \
+        "$(joined "$path" | awk '/^      - / { cond = "" } /^        if:/ { cond = $0 } /lightsail-ssh-access\.sh close/ { print cond }')"
+    check "T19 $wf: only opening the SSH access may fail without failing the run" \
+        "      - name: Allow this runner to reach SSH (VC-647)" \
+        "$(joined "$path" | awk '/^      - / { step = $0 } /^[[:space:]]+(- )?continue-on-error:/ { print step }')"
 done
+path="$WORKFLOW_DIR/deploy-prod.yml"
+if require_file T19 "$path"; then
+    check "T19 deploy-prod.yml: AWS credentials are refreshed right before the revoke" "refresh revoke" \
+        "$(step_order "$path" | awk -F'|' '$3 == "revoke" { print prev, $3 } { prev = $3 }')"
+    check "T19 deploy-prod.yml: the refresh runs whenever the opening was made" "        if: always() && env.VC647_RUNNER_CIDR != ''" \
+        "$(joined "$path" | awk '/^      - / { cond = "" } /^        if:/ { cond = $0 } /^        uses: aws-actions\/configure-aws-credentials@/ && cond != "" { print cond }')"
+fi
+path="$WORKFLOW_DIR/harden-lightsail-host.yml"
+if require_file T19 "$path"; then
+    check "T19 harden-lightsail-host.yml: the job has timeout-minutes: 20" 20 \
+        "$(lf "$path" | awk '/^    timeout-minutes:/ { print $2 }' | tr '\n' ' ' | sed 's/ $//')"
+fi
+path="$REPO_ROOT/.github/scripts/lightsail-ssh-access.sh"
+if require_file T19 "$path"; then
+    check "T19 lightsail-ssh-access.sh: the only direct aws call is the one with timeouts" \
+        '    AWS_MAX_ATTEMPTS=2 aws --cli-connect-timeout 10 --cli-read-timeout 15 lightsail "$@"' \
+        "$(joined "$path" | grep -E '(^|[[:space:](])aws[[:space:]]')"
+    check "T19 lightsail-ssh-access.sh: every Lightsail call goes through it (non-vacuous)" 4 \
+        "$(joined "$path" | grep -cE 'aws_lightsail (get|put)-')"
+fi
+for wf in $SAH_WORKFLOWS harden-lightsail-host.yml; do
+    path="$WORKFLOW_DIR/$wf"
+    require_file T19 "$path" || continue
+    env_name="$(expected_environment "$wf")"
+    block="$(lf "$path" | awk '/^concurrency:/ { b = 1; next } b && /^[^[:space:]]/ { b = 0 } b' | grep -vE '^[[:space:]]*(#|$)' | sort)"
+    check "T19 $wf: queues behind every other run against the same box, and is never dropped" \
+        "$(printf '  cancel-in-progress: false\n  group: erp-host-%s\n  queue: max' "${env_name:-production}")" "$block"
+done
+
+guard="$REPO_ROOT/.github/scripts/remote/check-boot-log.sh"
+if require_file T19 "$guard"; then
+    t19_dir="$(mktemp -d)"
+    mkdir -p "$t19_dir/bin" "$t19_dir/journal"
+    (cd "$t19_dir" && python3 -c 'import socket; socket.socket(socket.AF_UNIX).bind("socket")')
+    # Every stub reads its stdin, as a command that ate the piped script would.
+    cat > "$t19_dir/bin/sudo" <<'STUB'
+#!/usr/bin/env bash
+cat > /dev/null
+echo "sudo: unable to resolve host secret-host-name" >&2
+[ "${FAILS:-}" != "$1" ] || exit 1
+exec "$@"
+STUB
+    printf '#!/usr/bin/env bash\nshift\nexec "$@"\n' > "$t19_dir/bin/timeout"
+    # A persistent host's entry reaches the on-disk journal at the next sync; a volatile one's never does.
+    cat > "$t19_dir/bin/logger" <<'STUB'
+#!/usr/bin/env bash
+[ -n "${VOLATILE:-}" ] || echo "${*: -1}" >> "$T19_JOURNAL/pending"
+STUB
+    cat > "$t19_dir/bin/journalctl" <<'STUB'
+#!/usr/bin/env bash
+if [ "$1" = "--sync" ]; then
+    echo sync >> "$T19_JOURNAL/syncs"
+    if [ "$(grep -c . "$T19_JOURNAL/syncs")" -ge "${SYNCS_NEEDED:-1}" ] && [ -f "$T19_JOURNAL/pending" ]; then
+        cat "$T19_JOURNAL/pending" >> "$T19_JOURNAL/entries"
+    fi
+    exit 0
+fi
+[ "$1" = "-D" ] && cat "$2/entries"
+STUB
+    chmod +x "$t19_dir"/bin/*
+    run_guard() { # env from the caller; prints: exit status, FATAL lines, "left as they were" lines, env file
+        local rc=0
+        rm -f "$t19_dir/env"
+        [ -n "${NO_ENV:-}" ] || echo "FRAPPE_LOG_DRIVER=${DRIVER:-journald}" > "$t19_dir/env"
+        rm -f "$t19_dir/journal"/*
+        echo "boot-log-check-1-1-1" > "$t19_dir/journal/entries"
+        PATH="$t19_dir/bin:$PATH" T19_JOURNAL="$t19_dir/journal" MARKER_INTERVAL=0 \
+            JOURNAL_SOCKET="${SOCKET:-$t19_dir/socket}" JOURNAL_DIR="${JOURNAL:-$t19_dir/journal}" \
+            bash -s -- "$t19_dir/env" < "$guard" > "$t19_dir/out" 2>&1 || rc=$?
+        echo "$rc $(grep -c '^FATAL' "$t19_dir/out") $(grep -c 'were left as they were' "$t19_dir/out") $([ -e "$t19_dir/env" ] && echo kept || echo deleted)"
+    }
+    check "T19 boot log check: the defaults are the on-disk journal and journald's socket" 2 \
+        "$(lf "$guard" | grep -cxF -e 'JOURNAL_DIR="${JOURNAL_DIR:-/var/log/journal}"' \
+            -e 'JOURNAL_SOCKET="${JOURNAL_SOCKET:-/run/systemd/journal/socket}"')"
+    check "T19 boot log check: a journal stored on disk continues" "0 0 0 kept" "$(run_guard)"
+    check "T19 boot log check: it says so, so an empty run cannot pass" 1 "$(grep -c 'survives a reboot' "$t19_dir/out")"
+    check "T19 boot log check: an entry that needs a third sync still continues" "0 0 0 kept" "$(SYNCS_NEEDED=3 run_guard)"
+    check "T19 boot log check: a volatile journal with old files on disk stops" "1 1 1 deleted" "$(VOLATILE=1 run_guard)"
+    check "T19 boot log check: no /var/log/journal stops" "1 1 1 deleted" "$(JOURNAL="$t19_dir/none" run_guard)"
+    check "T19 boot log check: no journald socket stops" "1 1 1 deleted" "$(SOCKET="$t19_dir/none" run_guard)"
+    check "T19 boot log check: a failing logger stops" "1 1 1 deleted" "$(FAILS=logger run_guard)"
+    check "T19 boot log check: and the message names it" 1 "$(grep -c "'sudo logger' failed" "$t19_dir/out")"
+    check "T19 boot log check: a failing journalctl stops" "1 1 1 deleted" "$(FAILS=journalctl run_guard)"
+    check "T19 boot log check: and the message names it" 1 "$(grep -c "'sudo journalctl .*' failed" "$t19_dir/out")"
+    check "T19 boot log check: sudo errors, which carry the host name, stay out of the public log" 0 \
+        "$(grep -c 'secret-host-name' "$t19_dir/out")"
+    check "T19 boot log check: another log driver is not checked" "0 0 0 kept" "$(DRIVER=json-file VOLATILE=1 SOCKET="$t19_dir/none" run_guard)"
+    check "T19 boot log check: an unreadable env file stops" "1 1 1 deleted" "$(NO_ENV=1 run_guard)"
+    rm -rf "$t19_dir"
+fi
 path="$REPO_ROOT/docker/docker-compose.yml"
 if require_file T19 "$path"; then
     driver="$(lf "$path" | awk '/^  frappe:/ { b = 1; next } b && /^  [a-z]/ { exit } b && /^      driver:/ { print $2 }')"

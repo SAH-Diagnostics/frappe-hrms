@@ -60,6 +60,12 @@ case "$ACTION" in
     *) fail "Unknown action '$ACTION' (expected open or close)" ;;
 esac
 
+# The revoke runs in the few minutes GitHub leaves a cancelled job. The CLI's own limits (60s to
+# connect, 60s to read, several attempts) could use all of them on one stalled call.
+aws_lightsail() {
+    AWS_MAX_ATTEMPTS=2 aws --cli-connect-timeout 10 --cli-read-timeout 15 lightsail "$@"
+}
+
 detect_runner_cidr() {
     local ip="" url
     for url in https://checkip.amazonaws.com https://api.ipify.org; do
@@ -77,14 +83,14 @@ resolve_instance_name() {
         echo "$INSTANCE_NAME"
         return
     fi
-    aws lightsail get-instances \
+    aws_lightsail get-instances \
         --query "instances[?publicIpAddress=='${LIGHTSAIL_HOST}'].name | [0]" \
         --output text 2>/dev/null || true
 }
 
 read_port_states() {
     local out
-    if ! out=$(aws lightsail get-instance-port-states --instance-name "$1" --output json 2>&1); then
+    if ! out=$(aws_lightsail get-instance-port-states --instance-name "$1" --output json 2>&1); then
         fail "Could not read the Lightsail firewall (needs lightsail:GetInstancePortStates): $out"
     fi
     echo "$out"
@@ -162,7 +168,7 @@ apply_port_infos() {
     local instance="$1" edited="$2" tmp out
     tmp=$(mktemp)
     python3 -c 'import json,sys; json.dump(json.load(sys.stdin)["portInfos"], sys.stdout)' <<<"$edited" > "$tmp"
-    if ! out=$(aws lightsail put-instance-public-ports --instance-name "$instance" --port-infos "file://$tmp" 2>&1); then
+    if ! out=$(aws_lightsail put-instance-public-ports --instance-name "$instance" --port-infos "file://$tmp" 2>&1); then
         rm -f "$tmp"
         fail "Could not update the Lightsail firewall (needs lightsail:PutInstancePublicPorts): $out"
     fi
@@ -174,7 +180,7 @@ apply_port_infos() {
 # Shows source counts, not addresses: this log is public.
 show_public_ports() {
     echo "Public ports now in force at the Lightsail firewall (sources counted, not listed):"
-    aws lightsail get-instance-port-states --instance-name "$1" --output json 2>/dev/null \
+    aws_lightsail get-instance-port-states --instance-name "$1" --output json 2>/dev/null \
         | python3 -c 'import json, sys
 for s in sorted(json.load(sys.stdin).get("portStates", []), key=lambda s: s["fromPort"]):
     v4, v6 = s.get("cidrs") or [], s.get("ipv6Cidrs") or []

@@ -20,9 +20,9 @@
 #                 stops the timer). If step 2 never happens the timer undoes the sshd and
 #                 firewall changes. Do it in a maintenance window.
 #
-# Dispatch only, from main, never on push. Do not merge to main while an apply runs: the
-# deploy rewrites the same Lightsail SSH rule (read-modify-write) and can drop this run's
-# /32, which fails step 2 and lets the rollback fire (safe, but the apply is lost).
+# Dispatch only, from main, never on push. It shares a concurrency group with the production
+# deploy and nginx workflows, which rewrite the same Lightsail SSH rule (read-modify-write):
+# whichever starts second waits.
 #
 # This repository is public, so its Actions logs are too: the host address and every
 # secret are masked by fetch-aws-secrets.sh / lightsail-ssh-access.sh, and harden-host.sh
@@ -45,8 +45,10 @@ permissions:
   id-token: write
 
 concurrency:
-  group: erp-prod-host-harden
+  # Shared with deploy-prod.yml and configure-nginx-prod.yml: they change the same box and SSH rule.
+  group: erp-host-production
   cancel-in-progress: false
+  queue: max
 
 jobs:
   harden:

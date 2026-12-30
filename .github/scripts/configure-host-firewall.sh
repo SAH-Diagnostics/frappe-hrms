@@ -40,10 +40,12 @@ SSH_KEY_PATH="${4:-~/.ssh/lightsail_key}"
 # Expand ~ to home directory
 SSH_KEY_PATH="${SSH_KEY_PATH/#\~/$HOME}"
 
+source "$(dirname "${BASH_SOURCE[0]}")/ssh-liveness-opts.sh"
+
 echo "Configuring host firewall on $LIGHTSAIL_USER@$LIGHTSAIL_HOST:$LIGHTSAIL_PORT"
 
 # The heredoc delimiter is quoted: everything below runs verbatim on the instance.
-ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" 'bash -s' <<'REMOTE_EOF'
+ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" 'bash -s' <<'REMOTE_EOF'
 set -e
 
 if ! command -v ufw >/dev/null 2>&1; then
