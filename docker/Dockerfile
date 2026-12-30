@@ -40,7 +40,11 @@ RUN set -eu; \
     rm -rf /home/frappe/.cache
 
 COPY bucket-env.sh push-to-bucket.sh /home/frappe/
-COPY configure_2fa.py configure_mcp.py configure_microsoft_login.py /home/frappe/release/
+COPY configure_2fa.py configure_mcp.py configure_microsoft_login.py slot.sh slot_serve.py release_fingerprint.py /home/frappe/release/
+
+# What a migration of this release would act on. A deploy compares it with the live release's.
+RUN python3 /home/frappe/release/release_fingerprint.py /home/frappe/frappe-bench \
+        "frappe=$FRAPPE_REF" "erpnext=$ERPNEXT_REF" "hrms=$HRMS_REF" > /home/frappe/release-fingerprint.txt
 
 LABEL com.sahdiagnostics.erp.frappe=${FRAPPE_REF} \
       com.sahdiagnostics.erp.erpnext=${ERPNEXT_REF} \

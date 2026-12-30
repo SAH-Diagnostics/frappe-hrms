@@ -41,7 +41,9 @@ PY
 found="$(find /home/frappe -path '*/apps' -prune -o \( -name site_config.json -o -name .env \) -print)"
 [ -z "$found" ] || fail "the image holds a site config or an env file: $found"
 aws --version > /dev/null
-for f in /home/frappe/push-to-bucket.sh /home/frappe/bucket-env.sh /home/frappe/release/configure_{2fa,mcp,microsoft_login}.py; do
+grep -q '^file sah_crm/' /home/frappe/release-fingerprint.txt || fail "the release fingerprint is missing or empty"
+for f in /home/frappe/push-to-bucket.sh /home/frappe/bucket-env.sh /home/frappe/release/configure_{2fa,mcp,microsoft_login}.py \
+    /home/frappe/release/slot.sh /home/frappe/release/slot_serve.py; do
     [ -r "$f" ] || fail "$f is missing"
 done
 echo "✓ four apps import, every listed asset exists, no site, env file or secret in the image"

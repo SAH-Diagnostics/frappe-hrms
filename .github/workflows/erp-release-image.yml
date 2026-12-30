@@ -9,6 +9,7 @@ on:
       - 'docker/**'
       - '.github/scripts/build-release-image.sh'
       - '.github/scripts/check-release-image.sh'
+      - '.github/scripts/check-release-slots.sh'
       - '.github/workflows/erp-release-image.yml'
   workflow_dispatch:
 
@@ -57,3 +58,7 @@ jobs:
             echo "- On disk: $((size / 1000000)) MB"
             echo "- To transfer: $(($(stat -c %s "$RUNNER_TEMP/erp.tar.zst") / 1000000)) MB"
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run two slots from the loaded image
+        timeout-minutes: 30
+        run: bash .github/scripts/check-release-slots.sh "$IMAGE"

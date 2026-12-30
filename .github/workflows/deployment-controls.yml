@@ -71,3 +71,6 @@ jobs:
 
       - name: ERP release image recipe (Dockerfile, build and check scripts)
         run: bash docker/__tests__/release-image.test.sh
+
+      - name: Blue-green slots (compose.slot.yml, compose.shared.yml, slot.sh)
+        run: bash docker/__tests__/slots.test.sh
