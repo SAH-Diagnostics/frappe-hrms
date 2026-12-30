@@ -17,7 +17,20 @@ import subprocess
 import sys
 
 FILE_COMPARED_APP = "sah_crm"
-INERT_SUFFIXES = (".py", ".js", ".ts", ".jsx", ".tsx", ".vue", ".css", ".scss", ".sass", ".less", ".md", ".rst")
+INERT_SUFFIXES = (
+	".py",
+	".js",
+	".ts",
+	".jsx",
+	".tsx",
+	".vue",
+	".css",
+	".scss",
+	".sass",
+	".less",
+	".md",
+	".rst",
+)
 MIGRATE_HOOKS = {"before_migrate", "after_migrate"}
 
 
@@ -31,7 +44,9 @@ def is_inert(path, app):
 
 
 def has_migrate_hooks(source):
-	return any(isinstance(node, ast.Name) and node.id in MIGRATE_HOOKS for node in ast.walk(ast.parse(source)))
+	return any(
+		isinstance(node, ast.Name) and node.id in MIGRATE_HOOKS for node in ast.walk(ast.parse(source))
+	)
 
 
 def fingerprint(bench, versions):

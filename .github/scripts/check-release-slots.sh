@@ -129,7 +129,7 @@ for _ in range(180):
     if job.get_status(refresh=True) in ("finished", "failed"):
         break
     time.sleep(1)
-print(job.get_status(refresh=True), len(get_workers()))
+print(job.get_status(refresh=True).value, len(get_workers()))
 PY
 }
 check "a job queued by green is run by blue's worker, the only one" "finished 1" "$(run_job green)"

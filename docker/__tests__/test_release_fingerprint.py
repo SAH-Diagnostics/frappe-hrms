@@ -123,7 +123,9 @@ class FingerprintTest(unittest.TestCase):
 	def test_an_unpinned_version_is_refused(self):
 		versions = {**VERSIONS, "frappe": "version-16"}
 		with self.assertRaisesRegex(SystemExit, "no pinned version"):
-			release_fingerprint.main(["x", str(self.bench), *(f"{app}={ref}" for app, ref in versions.items())])
+			release_fingerprint.main(
+				["x", str(self.bench), *(f"{app}={ref}" for app, ref in versions.items())]
+			)
 
 
 if __name__ == "__main__":
