@@ -16,7 +16,8 @@
 # The output lands in a public Actions log, and sudo and journalctl errors can carry the host
 # name, so a failure names the command that failed and never prints its error.
 #
-# $1 is the env file of the release being deployed. JOURNAL_SOCKET, JOURNAL_DIR and
+# $1 is the uploaded env file of the release being deployed. It holds secrets, so a refused deploy
+# deletes it instead of leaving it in the deploy user's home. JOURNAL_SOCKET, JOURNAL_DIR and
 # MARKER_INTERVAL are overridable for the tests.
 set -uo pipefail
 
@@ -24,6 +25,8 @@ ENV_FILE="${1:?ENV_FILE is required}"
 JOURNAL_SOCKET="${JOURNAL_SOCKET:-/run/systemd/journal/socket}"
 JOURNAL_DIR="${JOURNAL_DIR:-/var/log/journal}"
 MARKER_INTERVAL="${MARKER_INTERVAL:-2}"
+
+trap '[ "$?" -eq 0 ] || rm -f -- "$ENV_FILE"' EXIT
 
 # </dev/null: this script arrives on stdin, and a command that reads it would eat the rest.
 as_root() { timeout 30 sudo "$@" < /dev/null 2> /dev/null; }

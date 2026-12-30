@@ -834,6 +834,12 @@ echo "T19: a deploy cannot hang on a dead box, and the frappe boot log outlives 
 joined() { lf "$1" | grep -v '^[[:space:]]*#' | awk '{ if (sub(/[[:space:]]*\\$/, "")) printf "%s ", $0; else print }'; }
 # An SSH call, as opposed to the word: the command, then an option, a quoted word or a variable.
 export SSH_CALL_RE='(^|[[:space:];|&(])(ssh|scp|rsync)[[:space:]]+[-"$]'
+# ConnectTimeout/ServerAliveInterval/ServerAliveCountMax of each call on stdin, each distinct set
+# once. ssh keeps the first value it is given for an option, so that is the one reported.
+first_ssh_opts() {
+    awk 'function first(key) { return match($0, key "=[^[:space:]]+") ? substr($0, RSTART + length(key) + 1, RLENGTH - length(key) - 1) : "none" }
+        { print first("ConnectTimeout") "/" first("ServerAliveInterval") "/" first("ServerAliveCountMax") }' | sort -u
+}
 ssh_scripts=""
 ssh_script_count=0
 while IFS= read -r path; do
@@ -889,8 +895,8 @@ for name in $ssh_scripts; do
         set -- "$@" u host.invalid 22 "$t19_run/key"
     fi
     run_script "$name" "$@" > /dev/null
-    check "T19 $name: ssh receives ConnectTimeout, ServerAliveInterval and ServerAliveCountMax at run time" yes \
-        "$(awk '{ n++ } /-o ConnectTimeout=20/ && /-o ServerAliveInterval=30/ && /-o ServerAliveCountMax=4/ { ok++ } END { print (n > 0 && n == ok) ? "yes" : "no:" ok + 0 "/" n + 0 }' "$t19_run/calls")"
+    check "T19 $name: ssh receives ConnectTimeout, ServerAliveInterval and ServerAliveCountMax at run time" 20/30/4 \
+        "$(first_ssh_opts < "$t19_run/calls")"
 done
 
 deploy_args="https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml u host.invalid 22 staging $t19_run/key"
@@ -976,9 +982,26 @@ for wf in $SAH_WORKFLOWS; do
     # the revoke all have to fit, with a minute to spare.
     check "T19 $wf: always() SSH, refresh and revoke steps are all limited, 4 minutes at most in total" yes \
         "$(awk -F'|' '$2 == 1 && $3 ~ /^(ssh|refresh|revoke)$/ { n++; t += $1; if ($1 + 0 < 1) bad = 1 } END { print (n >= 2 && !bad && t <= 4) ? "yes" : "no:" t + 0 }' <<< "$order")"
-    check "T19 $wf: every ssh call in the workflow has liveness options" 0 \
-        "$(joined "$path" | grep -E "$SSH_CALL_RE" | grep -vcE 'ConnectTimeout=[0-9]+ .*ServerAliveInterval=[0-9]+ .*ServerAliveCountMax=[0-9]+')"
+    check "T19 $wf: every ssh call in the workflow has liveness options" 10/10/3 \
+        "$(joined "$path" | grep -E "$SSH_CALL_RE" | first_ssh_opts)"
+    check "T19 $wf: the revoke runs whenever the opening was made" "        if: always() && env.VC647_RUNNER_CIDR != ''" \
+        "$(joined "$path" | awk '/^      - / { cond = "" } /^        if:/ { cond = $0 } /lightsail-ssh-access\.sh close/ { print cond }')"
+    check "T19 $wf: only opening the SSH access may fail without failing the run" \
+        "      - name: Allow this runner to reach SSH (VC-647)" \
+        "$(joined "$path" | awk '/^      - / { step = $0 } /^[[:space:]]+(- )?continue-on-error:/ { print step }')"
 done
+path="$WORKFLOW_DIR/deploy-prod.yml"
+if require_file T19 "$path"; then
+    check "T19 deploy-prod.yml: AWS credentials are refreshed right before the revoke" "refresh revoke" \
+        "$(step_order "$path" | awk -F'|' '$3 == "revoke" { print prev, $3 } { prev = $3 }')"
+    check "T19 deploy-prod.yml: the refresh runs whenever the opening was made" "        if: always() && env.VC647_RUNNER_CIDR != ''" \
+        "$(joined "$path" | awk '/^      - / { cond = "" } /^        if:/ { cond = $0 } /^        uses: aws-actions\/configure-aws-credentials@/ && cond != "" { print cond }')"
+fi
+path="$WORKFLOW_DIR/harden-lightsail-host.yml"
+if require_file T19 "$path"; then
+    check "T19 harden-lightsail-host.yml: the job has timeout-minutes: 20" 20 \
+        "$(lf "$path" | awk '/^    timeout-minutes:/ { print $2 }' | tr '\n' ' ' | sed 's/ $//')"
+fi
 path="$REPO_ROOT/.github/scripts/lightsail-ssh-access.sh"
 if require_file T19 "$path"; then
     check "T19 lightsail-ssh-access.sh: the only direct aws call is the one with timeouts" \
@@ -1027,32 +1050,34 @@ fi
 [ "$1" = "-D" ] && cat "$2/entries"
 STUB
     chmod +x "$t19_dir"/bin/*
-    run_guard() { # env from the caller; prints: exit status, FATAL lines, "left as they were" lines
+    run_guard() { # env from the caller; prints: exit status, FATAL lines, "left as they were" lines, env file
         local rc=0
+        rm -f "$t19_dir/env"
+        [ -n "${NO_ENV:-}" ] || echo "FRAPPE_LOG_DRIVER=${DRIVER:-journald}" > "$t19_dir/env"
         rm -f "$t19_dir/journal"/*
         echo "boot-log-check-1-1-1" > "$t19_dir/journal/entries"
         PATH="$t19_dir/bin:$PATH" T19_JOURNAL="$t19_dir/journal" MARKER_INTERVAL=0 \
             JOURNAL_SOCKET="${SOCKET:-$t19_dir/socket}" JOURNAL_DIR="${JOURNAL:-$t19_dir/journal}" \
             bash -s -- "$t19_dir/env" < "$guard" > "$t19_dir/out" 2>&1 || rc=$?
-        echo "$rc $(grep -c '^FATAL' "$t19_dir/out") $(grep -c 'were left as they were' "$t19_dir/out")"
+        echo "$rc $(grep -c '^FATAL' "$t19_dir/out") $(grep -c 'were left as they were' "$t19_dir/out") $([ -e "$t19_dir/env" ] && echo kept || echo deleted)"
     }
-    echo 'FRAPPE_LOG_DRIVER=journald' > "$t19_dir/env"
-    check "T19 boot log check: a journal stored on disk continues" "0 0 0" "$(run_guard)"
+    check "T19 boot log check: the defaults are the on-disk journal and journald's socket" 2 \
+        "$(lf "$guard" | grep -cxF -e 'JOURNAL_DIR="${JOURNAL_DIR:-/var/log/journal}"' \
+            -e 'JOURNAL_SOCKET="${JOURNAL_SOCKET:-/run/systemd/journal/socket}"')"
+    check "T19 boot log check: a journal stored on disk continues" "0 0 0 kept" "$(run_guard)"
     check "T19 boot log check: it says so, so an empty run cannot pass" 1 "$(grep -c 'survives a reboot' "$t19_dir/out")"
-    check "T19 boot log check: an entry that needs a third sync still continues" "0 0 0" "$(SYNCS_NEEDED=3 run_guard)"
-    check "T19 boot log check: a volatile journal with old files on disk stops" "1 1 1" "$(VOLATILE=1 run_guard)"
-    check "T19 boot log check: no /var/log/journal stops" "1 1 1" "$(JOURNAL="$t19_dir/none" run_guard)"
-    check "T19 boot log check: no journald socket stops" "1 1 1" "$(SOCKET="$t19_dir/none" run_guard)"
-    check "T19 boot log check: a failing logger stops" "1 1 1" "$(FAILS=logger run_guard)"
+    check "T19 boot log check: an entry that needs a third sync still continues" "0 0 0 kept" "$(SYNCS_NEEDED=3 run_guard)"
+    check "T19 boot log check: a volatile journal with old files on disk stops" "1 1 1 deleted" "$(VOLATILE=1 run_guard)"
+    check "T19 boot log check: no /var/log/journal stops" "1 1 1 deleted" "$(JOURNAL="$t19_dir/none" run_guard)"
+    check "T19 boot log check: no journald socket stops" "1 1 1 deleted" "$(SOCKET="$t19_dir/none" run_guard)"
+    check "T19 boot log check: a failing logger stops" "1 1 1 deleted" "$(FAILS=logger run_guard)"
     check "T19 boot log check: and the message names it" 1 "$(grep -c "'sudo logger' failed" "$t19_dir/out")"
-    check "T19 boot log check: a failing journalctl stops" "1 1 1" "$(FAILS=journalctl run_guard)"
+    check "T19 boot log check: a failing journalctl stops" "1 1 1 deleted" "$(FAILS=journalctl run_guard)"
     check "T19 boot log check: and the message names it" 1 "$(grep -c "'sudo journalctl .*' failed" "$t19_dir/out")"
     check "T19 boot log check: sudo errors, which carry the host name, stay out of the public log" 0 \
         "$(grep -c 'secret-host-name' "$t19_dir/out")"
-    echo 'FRAPPE_LOG_DRIVER=json-file' > "$t19_dir/env"
-    check "T19 boot log check: another log driver is not checked" "0 0 0" "$(VOLATILE=1 SOCKET="$t19_dir/none" run_guard)"
-    rm -f "$t19_dir/env"
-    check "T19 boot log check: an unreadable env file stops" "1 1 1" "$(run_guard)"
+    check "T19 boot log check: another log driver is not checked" "0 0 0 kept" "$(DRIVER=json-file VOLATILE=1 SOCKET="$t19_dir/none" run_guard)"
+    check "T19 boot log check: an unreadable env file stops" "1 1 1 deleted" "$(NO_ENV=1 run_guard)"
     rm -rf "$t19_dir"
 fi
 path="$REPO_ROOT/docker/docker-compose.yml"
