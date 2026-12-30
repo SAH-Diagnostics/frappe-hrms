@@ -68,3 +68,6 @@ jobs:
       - name: Host hardening renderers and parsers (docker/host/harden-host.sh)
         # Unit layer only; the ubuntu:22.04 container layer (--container) is run by hand.
         run: bash docker/__tests__/harden-host.test.sh
+
+      - name: ERP release image recipe (Dockerfile, build and check scripts)
+        run: bash docker/__tests__/release-image.test.sh

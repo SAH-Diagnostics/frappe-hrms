@@ -1,0 +1,59 @@
+name: ERP release image
+
+# Builds and checks the ERP release image (docker/Dockerfile) on pull requests, so the first build
+# of a change never happens inside a deploy (VC-891). It publishes nothing and holds no
+# credentials: no secrets, no environment, a read-only token.
+on:
+  pull_request:
+    paths:
+      - 'docker/**'
+      - '.github/scripts/build-release-image.sh'
+      - '.github/scripts/check-release-image.sh'
+      - '.github/workflows/erp-release-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: erp-release-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: sah-erp:ci
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Build the image
+        env:
+          SAH_CRM_BRANCH: ${{ github.base_ref == 'main' && 'main' || 'staging' }}
+        run: bash .github/scripts/build-release-image.sh "$IMAGE" "$SAH_CRM_BRANCH"
+
+      - name: Check the image
+        run: bash .github/scripts/check-release-image.sh "$IMAGE"
+
+      # A deploy sends the image to the server with save and load. These two steps show in their
+      # durations, and in the summary, what that costs before a deploy depends on it.
+      - name: Save the image
+        run: |
+          set -o pipefail
+          docker save "$IMAGE" | zstd -T0 -3 -q -o "$RUNNER_TEMP/erp.tar.zst"
+
+      - name: Load the image into an empty Docker
+        run: |
+          size="$(docker image inspect --format '{{.Size}}' "$IMAGE")"
+          docker image rm --force "$IMAGE" > /dev/null
+          docker image prune --all --force > /dev/null
+          docker builder prune --all --force > /dev/null
+          docker load --input "$RUNNER_TEMP/erp.tar.zst"
+          {
+            echo '## ERP release image'
+            echo "- On disk: $((size / 1000000)) MB"
+            echo "- To transfer: $(($(stat -c %s "$RUNNER_TEMP/erp.tar.zst") / 1000000)) MB"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

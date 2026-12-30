@@ -54,6 +54,7 @@
 #       fit the five minutes GitHub leaves a cancelled job;
 #       workflows that change one box share a concurrency group; the frappe container logs to
 #       journald, and check-boot-log.sh stops a deploy to a host that would lose that log
+#   T20 the release image workflow holds no credentials, publishes nothing and is bounded
 #
 # REPO_ROOT can be overridden to run the same assertions against another checkout, which is
 # how red-on-base and mutation runs are produced. Nothing here touches a network or AWS.
@@ -76,6 +77,8 @@ OIDC_WORKFLOWS="deploy-prod.yml configure-nginx-prod.yml"
 # Its own list, NOT $SAH_WORKFLOWS: it is not a deploy workflow, holds no environment and no
 # secrets, so T2/T5/T12 do not apply to it.
 SECRET_SCAN_WORKFLOW="secret-scan.yml"
+# Builds the ERP release image on pull requests; no environment, no secrets (T1, T3, T4, T20).
+IMAGE_WORKFLOW="erp-release-image.yml"
 
 ALLOWED_OWNERS="@mohammad-dasseh @alitamoor-dev"
 SCAN_ROOTS=".github docker scripts"
@@ -122,7 +125,7 @@ echo
 
 # ---------------------------------------------------------------------------
 echo "T1: one top-level permissions block per workflow, contents: read, nothing else writable"
-for wf in $SAH_WORKFLOWS $SECRET_SCAN_WORKFLOW; do
+for wf in $SAH_WORKFLOWS $SECRET_SCAN_WORKFLOW $IMAGE_WORKFLOW; do
     path="$WORKFLOW_DIR/$wf"
     require_file T1 "$path" || continue
     headers="$(lf "$path" | grep -cE '^permissions:')"
@@ -168,7 +171,7 @@ echo
 
 # ---------------------------------------------------------------------------
 echo "T3: no workflow writes to GITHUB_ENV"
-for wf in $SAH_WORKFLOWS $SECRET_SCAN_WORKFLOW; do
+for wf in $SAH_WORKFLOWS $SECRET_SCAN_WORKFLOW $IMAGE_WORKFLOW; do
     path="$WORKFLOW_DIR/$wf"
     require_file T3 "$path" || continue
     count="$(lf "$path" | grep -c GITHUB_ENV)"
@@ -179,7 +182,7 @@ echo
 # ---------------------------------------------------------------------------
 echo "T4: every action is pinned to a full commit SHA with a version comment"
 PIN_RE='^[[:space:]]*-?[[:space:]]*uses:[[:space:]]+[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}[[:space:]]+#[[:space:]]*v[0-9]+(\.[0-9]+){0,2}[[:space:]]*$'
-for wf in $SAH_WORKFLOWS $CONTROLS_WORKFLOW $SECRET_SCAN_WORKFLOW $MONITOR_WORKFLOW; do
+for wf in $SAH_WORKFLOWS $CONTROLS_WORKFLOW $SECRET_SCAN_WORKFLOW $MONITOR_WORKFLOW $IMAGE_WORKFLOW; do
     path="$WORKFLOW_DIR/$wf"
     require_file T4 "$path" || continue
     total="$(lf "$path" | grep -cE '^[[:space:]]*-?[[:space:]]*uses:')"
@@ -1065,6 +1068,21 @@ path="$REPO_ROOT/.github/scripts/generate-env-file.sh"
 if require_file T19 "$path"; then
     check "T19 generate-env-file.sh: deploys set FRAPPE_LOG_DRIVER=journald" 1 \
         "$(lf "$path" | grep -cxF 'echo "FRAPPE_LOG_DRIVER=journald" >> "$OUTPUT_ENV_FILE"')"
+fi
+echo
+
+# ---------------------------------------------------------------------------
+echo "T20: the release image workflow holds no credentials, publishes nothing and is bounded"
+path="$WORKFLOW_DIR/$IMAGE_WORKFLOW"
+if require_file T20 "$path"; then
+    body="$(lf "$path" | grep -vE '^[[:space:]]*#')"
+    check "T20 $IMAGE_WORKFLOW: references no secrets" 0 "$(grep -cE 'secrets[.[]|github\.token' <<< "$body")"
+    check "T20 $IMAGE_WORKFLOW: binds no environment" 0 "$(grep -cE '^[[:space:]]+environment:' <<< "$body")"
+    check "T20 $IMAGE_WORKFLOW: never runs with the base repository's token (pull_request_target)" 0 "$(grep -c 'pull_request_target' <<< "$body")"
+    check "T20 $IMAGE_WORKFLOW: logs in to no registry and pushes nothing" 0 "$(grep -cE 'docker (login|push)|--push|configure-aws-credentials' <<< "$body")"
+    check "T20 $IMAGE_WORKFLOW: the job has a limit" 1 "$(grep -cE '^    timeout-minutes: [0-9]+$' <<< "$body")"
+    check "T20 $IMAGE_WORKFLOW: builds, then checks the image" "build check" \
+        "$(grep -oE 'bash \.github/scripts/(build|check)-release-image\.sh' <<< "$body" | sed -E 's/.*(build|check)-.*/\1/' | tr '\n' ' ' | sed 's/ $//')"
 fi
 echo
 
