@@ -35,7 +35,7 @@ if [ ! -f "$SSH_KEY_PATH" ]; then
 fi
 
 # Execute test command
-if ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "echo 'SSH Connection successful'" 2>&1; then
+if ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new "${SSH_LIVENESS_OPTS[@]}" "$LIGHTSAIL_USER@$LIGHTSAIL_HOST" "echo 'SSH Connection successful'" 2>&1; then
     echo "✓ SSH connection successful"
     echo "Connection details:"
     echo "  User: $LIGHTSAIL_USER"
