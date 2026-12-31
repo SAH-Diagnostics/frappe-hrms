@@ -8,6 +8,10 @@ branch, so it is compared by file. Files that a migration cannot act on are left
 recognised is kept, because a needless maintenance window is cheaper than a missed migration.
 
 Usage: release_fingerprint.py <bench folder> <app>=<version> ...
+       release_fingerprint.py <bench folder> --installed
+
+The second form reads the versions from the installed apps, for a container that was not made from a
+release image.
 """
 
 import ast
@@ -72,8 +76,22 @@ def fingerprint(bench, versions):
 	return lines + sorted(files)
 
 
+def installed_versions(bench):
+	versions = {}
+	for app in ("frappe", "erpnext", "hrms"):
+		init_file = os.path.join(bench, "apps", app, app, "__init__.py")
+		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-security-file-traversal
+		with open(init_file) as f:
+			found = re.search(r'^__version__ = "([^"]+)"', f.read(), re.MULTILINE)
+		versions[app] = f"v{found[1]}" if found else ""
+	return versions
+
+
 def main(argv):
-	versions = dict(arg.split("=", 1) for arg in argv[2:])
+	if argv[2:] == ["--installed"]:
+		versions = installed_versions(argv[1])
+	else:
+		versions = dict(arg.split("=", 1) for arg in argv[2:])
 	for app, version in versions.items():
 		if not re.fullmatch(r"v\d+\.\d+\.\d+", version):
 			raise SystemExit(f"FATAL: {app} has no pinned version: {version!r}")

@@ -120,6 +120,21 @@ class FingerprintTest(unittest.TestCase):
 		self.apps("frappe", "hrms", "erpnext", "sah_crm")
 		self.assertNotEqual(self.base, self.take())
 
+	def test_a_container_without_a_release_image_gives_the_same_output(self):
+		for app, version in VERSIONS.items():
+			init_file = self.bench / "apps" / app / app / "__init__.py"
+			init_file.parent.mkdir(parents=True)
+			init_file.write_text(f'import os\n__version__ = "{version[1:]}"\n')
+		script = [sys.executable, DOCKER / "release_fingerprint.py", self.bench]
+		outputs = [
+			subprocess.run([*script, *args], check=True, capture_output=True, text=True).stdout
+			for args in (["--installed"], [f"{app}={ref}" for app, ref in VERSIONS.items()])
+		]
+		self.assertEqual(outputs[0], outputs[1])
+		init_file.write_text("")
+		with self.assertRaisesRegex(SystemExit, "no pinned version"):
+			release_fingerprint.main(["x", str(self.bench), "--installed"])
+
 	def test_an_unpinned_version_is_refused(self):
 		versions = {**VERSIONS, "frappe": "version-16"}
 		with self.assertRaisesRegex(SystemExit, "no pinned version"):

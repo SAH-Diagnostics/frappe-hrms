@@ -1106,7 +1106,7 @@ if require_file T20 "$path"; then
     check "T20 $IMAGE_WORKFLOW: never runs with the base repository's token (pull_request_target)" 0 "$(grep -c 'pull_request_target' <<< "$body")"
     check "T20 $IMAGE_WORKFLOW: logs in to no registry and pushes nothing" 0 "$(grep -cE 'docker (login|push)|--push|configure-aws-credentials' <<< "$body")"
     check "T20 $IMAGE_WORKFLOW: the job has a limit" 1 "$(grep -cE '^    timeout-minutes: [0-9]+$' <<< "$body")"
-    check "T20 $IMAGE_WORKFLOW: builds, then checks the image, then runs two slots from it" "build-release-image check-release-image check-release-slots" \
+    check "T20 $IMAGE_WORKFLOW: builds, then checks the image, then runs two slots from it, then switches between them" "build-release-image check-release-image check-release-slots check-release-switch" \
         "$(sed -nE 's#.*bash \.github/scripts/((build|check)-release-[a-z]+)\.sh.*#\1#p' <<< "$body" | tr '\n' ' ' | sed 's/ $//')"
 fi
 echo

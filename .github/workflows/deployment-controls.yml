@@ -74,3 +74,6 @@ jobs:
 
       - name: Blue-green slots (compose.slot.yml, compose.shared.yml, slot.sh)
         run: bash docker/__tests__/slots.test.sh
+
+      - name: Blue-green switch, rollback and recovery (remote/erp-slots.sh)
+        run: bash .github/scripts/__tests__/erp-slots.test.sh
