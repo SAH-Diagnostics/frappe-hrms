@@ -41,6 +41,10 @@ on_exit() {
         sudo cat "$STATE_DIR/phase" "$UPSTREAM" >&2 || true
         sudo tail -n 60 "$STATE_DIR/last.log" >&2 || true
         docker ps --all >&2 || true
+        for q in short default long; do
+            echo "$q: $(docker exec erp-shared-queue-1 redis-cli LLEN "rq:queue:home-frappe-frappe-bench:$q") jobs waiting" >&2 || true
+        done
+        sql "SELECT method, last_execution, NOW() FROM \`tabScheduled Job Type\` ORDER BY last_execution DESC LIMIT 5" >&2 || true
         for c in $(docker ps --all --format '{{.Names}}' | grep -E '^(erp-(blue|green)-|docker-frappe-1$)'); do
             echo "--- $c" >&2
             docker logs --tail 20 "$c" >&2 2>&1 || true
@@ -126,6 +130,7 @@ reads() {
 }
 slow_read() { request slow done -b "$work/jar" "https://$SITE/api/method/frappe.slot_check.slow"; }
 writes() {
+    [ ! -e "$work/no-writes" ] || { sleep 0.5; return 0; }
     n=$((n + 1))
     ! request write "" -b "$work/jar" -X POST -d "n=$n" "https://$SITE/api/method/frappe.slot_check.write" || echo "$n" >> "$work/written"
     sleep 0.5
@@ -331,7 +336,11 @@ check "blue is live" "live: blue   phase: idle   previous: green" "$(status)"
 check "the job from before the first kill finished, once" "1 1" "$(job_rows killed-before)"
 
 step "The checks a deploy makes on the live slot"
+# The writes fill the short queue, which a worker empties before it takes a scheduled job. On a slow
+# runner that never ends, and the scheduler looks stopped.
+touch "$work/no-writes"
 bash -s -- /opt/app docker/docker-compose.yml "https://$SITE" 300 15 slots < "$SCRIPTS/remote/verify-site.sh"
+rm "$work/no-writes"
 
 step "What the requests saw"
 touch "$work/stop"
