@@ -80,6 +80,18 @@ server {
 
     location /assets {
         proxy_pass http://erp_active;
+        proxy_intercept_errors on;
+        error_page 404 = @old_assets;
+        expires 7d;
+        add_header Cache-Control "public, immutable";
+        $SECURITY_HEADERS
+    }
+
+    # Built files of earlier releases, for browser tabs opened before a switch (VC-891).
+    # .github/scripts/remote/erp-slots.sh fills this folder.
+    location @old_assets {
+        root /var/cache/erp-old-assets;
+        try_files \$uri =404;
         expires 7d;
         add_header Cache-Control "public, immutable";
         $SECURITY_HEADERS

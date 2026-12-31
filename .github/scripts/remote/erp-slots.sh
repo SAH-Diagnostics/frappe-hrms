@@ -37,6 +37,8 @@ ENV_FILE="${ENV_FILE:-/opt/app/.env}"
 STATE_DIR="${STATE_DIR:-/var/lib/erp-slots}"
 UPSTREAM="${UPSTREAM:-/etc/nginx/conf.d/erp-upstream.conf}"
 NGINX_PID="${NGINX_PID:-/run/nginx.pid}"
+OLD_ASSETS="${OLD_ASSETS:-/var/cache/erp-old-assets}" # render-nginx-conf.sh names it too
+OLD_ASSET_DAYS="${OLD_ASSET_DAYS:-14}"
 MEMINFO="${MEMINFO:-/proc/meminfo}"
 DOCKER_ROOT="${DOCKER_ROOT:-/var/lib/docker}"
 PUBLIC_DOMAIN="${PUBLIC_DOMAIN:-}"
@@ -248,7 +250,21 @@ reload_nginx() {
     done
 }
 
+# A browser tab opened before a switch still asks for the built files of its release. nginx looks here
+# when the live slot does not have one. Only files with a hash in their name: the others exist in
+# every release, and an old copy must not stand in for one.
+keep_assets() { # $1 = slot that is about to stop serving
+    # shellcheck disable=SC2016
+    install -d -m 755 "$OLD_ASSETS" \
+        && timeout -k 10 120 docker exec -w /home/frappe/frappe-bench/sites "$(box "$1" web)" bash -c 'set -o pipefail
+            find -L assets/*/dist -type f -name "*.bundle.*" ! -name "*.map" -print0 | tar --null -T - -chf -' 2>> "$LOG" \
+        | tar -C "$OLD_ASSETS" --no-same-owner -xmf - 2>> "$LOG" && chmod -R u=rwX,go=rX "$OLD_ASSETS" \
+        || warn "the built files of $1 were not kept; a browser tab that is already open may need a reload"
+    find "$OLD_ASSETS" -type f -mtime +"$OLD_ASSET_DAYS" -delete 2>> "$LOG"
+}
+
 switch_traffic() { # $1 = slot
+    keep_assets "$(live_slot)"
     cp -p "$UPSTREAM" "$STATE_DIR/upstream.before" || return 1
     printf 'upstream erp_active {\n    server 127.0.0.1:%s;\n}\n' "$(port_of "$1")" > "$UPSTREAM.new" \
         && chmod 644 "$UPSTREAM.new" && mv -f "$UPSTREAM.new" "$UPSTREAM" || return 1

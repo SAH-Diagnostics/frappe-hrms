@@ -592,11 +592,13 @@ if require_file T16 "$path"; then
             END { blocks = 0; bad = 0
                 for (b in has) { blocks++; for (i = 1; i <= 4; i++) if (!h[b, i]) bad++ }
                 print blocks ":" bad }' "$conf")"
-        check "T16 vhost: both header blocks (server, /assets) carry all four security headers" "2:0" "$missing"
+        check "T16 vhost: the three header blocks (server, /assets, old assets) carry all four security headers" "3:0" "$missing"
         # Parity with Virtual Clinics: two-year HSTS on subdomains, never preload (a browser
         # list entry for the whole registrable domain, slow to undo).
-        check "T16 vhost: HSTS is max-age=63072000; includeSubDomains in both header blocks" 2 \
+        check "T16 vhost: HSTS is max-age=63072000; includeSubDomains in all three header blocks" 3 \
             "$(grep -cF 'add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;' "$conf")"
+        check "T16 vhost: an asset the live slot does not have comes from the folder erp-slots.sh keeps old ones in" "1 1 1" \
+            "$(grep -cF 'error_page 404 = @old_assets;' "$conf") $(grep -cF 'proxy_intercept_errors on;' "$conf") $(grep -cF "root $(sed -nE 's/^OLD_ASSETS="\$\{OLD_ASSETS:-([^}]+)\}".*/\1/p' "$REPO_ROOT/.github/scripts/remote/erp-slots.sh");" "$conf")"
         check "T16 vhost: HSTS never asks for preload" 0 "$(grep -ci 'preload' "$conf")"
         check "T16 vhost: server_tokens off in both server blocks" 2 \
             "$(grep -cE '^[[:space:]]*server_tokens[[:space:]]+off;' "$conf")"

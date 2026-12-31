@@ -124,6 +124,7 @@ until_stopped() { while [ ! -e "$work/stop" ]; do "$@" || true; done; }
 reads() {
     request login 'id="login_email"' "https://$SITE/login" || true
     request asset "" "https://$SITE$asset" || true
+    request old-asset old-asset-of-one "https://$SITE$OLD_ASSET" || true
     request session Administrator -b "$work/jar" "https://$SITE/api/method/frappe.auth.get_logged_user" || true
     request file slot-check-private -b "$work/jar" "https://$SITE/private/files/slot-check-private.txt" || true
     sleep 0.1
@@ -179,12 +180,14 @@ RUN chmod 644 /home/frappe/frappe-bench/apps/frappe/frappe/slot_check.py && $2
 USER frappe
 DOCKERFILE
 }
-variant one "echo one > /home/frappe/release/name"
+# Only release one has this built file, so an open tab of that release asks for it after every switch.
+OLD_ASSET=/assets/frappe/dist/js/slot-check.bundle.ONEONE11.js
+variant one "echo one > /home/frappe/release/name && echo old-asset-of-one > $SITES$OLD_ASSET && chmod 644 $SITES$OLD_ASSET"
 variant two "echo two > /home/frappe/release/name"
 migrating() { # $1 = tag, $2 = the field it adds to ToDo, $3 = year of that change, $4 = body of its patch
     variant "$1" "echo 'file $1' >> /home/frappe/release-fingerprint.txt && cd /home/frappe/frappe-bench/apps/frappe/frappe \
         && printf 'def execute():\\n\\t$4\\n' > slot_check_$2.py && chmod 644 slot_check_$2.py && printf '\\nfrappe.slot_check_$2\\n' >> patches.txt \
-        && python3 -c \"import json; p = 'desk/doctype/todo/todo.json'; d = json.load(open(p)); d['fields'].append({'fieldname': '$2', 'fieldtype': 'Data', 'label': '$2'}); d['field_order'].append('$2'); d['modified'] = '$3-01-01 00:00:00.000000'; json.dump(d, open(p, 'w'))\""
+        && python3 -I -c \"import json; p = 'desk/doctype/todo/todo.json'; d = json.load(open(p)); d['fields'].append({'fieldname': '$2', 'fieldtype': 'Data', 'label': '$2'}); d['field_order'].append('$2'); d['modified'] = '$3-01-01 00:00:00.000000'; json.dump(d, open(p, 'w'))\""
 }
 migrating migrates check_one 2030 pass
 migrating migrates-badly check_bad 2031 "raise Exception"
@@ -274,6 +277,10 @@ check "green is live" "live: green   phase: idle   previous: legacy" "$(status)"
 check "the running job finished, once" "1 1" "$(job_rows first-move)"
 check "the old container would not start again after a reboot" no "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' docker-frappe-1)"
 refused "the next release waits for the old container to be retired" "run retire-legacy" release erp-check:one
+
+check "green does not have the old release's built file, and nginx still answers it" "404 200" \
+    "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:8001$OLD_ASSET") $(http -o /dev/null -w '%{http_code}' "https://$SITE$OLD_ASSET")"
+check "a built file nobody has is still a 404" 404 "$(http -o /dev/null -w '%{http_code}' "https://$SITE/assets/frappe/dist/js/none.bundle.NONE1111.js")"
 
 step "Back to the old container, with a job running in green"
 long_job erp-green-web-1 move-back 30
@@ -372,7 +379,7 @@ for _ in $(seq 120); do
     [ "$(job_rows "$last")" != "1 1" ] || break
     sleep 2
 done
-for kind in login asset session file slow write background; do
+for kind in login asset old-asset session file slow write background; do
     [ -s "$work/good.$kind" ] || die "no $kind sample was taken"
     [ ! -s "$work/bad.$kind" ] || die "$kind: $(wc -l < "$work/bad.$kind") of $(wc -l < "$work/good.$kind") failed"
     echo "✓ $kind: $(wc -l < "$work/good.$kind"), none failed"

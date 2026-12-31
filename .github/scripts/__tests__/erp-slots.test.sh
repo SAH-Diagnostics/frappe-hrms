@@ -91,6 +91,9 @@ if a[0] == "exec":
     n = next(x for x in a if x.startswith("erp-") or x == LEGACY); t = "workers" if "workers" in a else a[-1]
     if not up(n): sys.exit(1)
     slot = "legacy" if n == LEGACY else n.split("-")[1]
+    if "bash" in a:
+        log(f"assets {slot}"); d = W / "built" / slot / "assets/frappe/dist/js"; d.mkdir(parents=True, exist_ok=True)
+        (d / f"desk.bundle.{slot}.js").write_text(slot); sys.exit(subprocess.run(["tar", "-C", str(W / "built" / slot), "-cf", "-", "assets"]).returncode)
     if "cron" in a: log(f"cron {t}"); sys.exit(0)
     if t == "--installed": print("app frappe v16"); print(os.environ.get("SCHEMA_legacy", "same")); sys.exit(0)
     if slot == "legacy" and "def pause_scheduler" not in sys.stdin.read(): sys.exit(1)
@@ -183,7 +186,7 @@ review() { # pairs like same:new, from and to; writes the reviewed migrations
 }
 reset() { # $1 = live slot
     local s
-    rm -rf "$WORK/state" "$WORK/containers" "$WORK/paused" "$WORK/policy" "$WORK"/pending-* "$WORK"/closed-* "$WORK"/db-* "$WORK"/migrate*
+    rm -rf "$WORK/state" "$WORK/containers" "$WORK/paused" "$WORK/policy" "$WORK"/pending-* "$WORK"/closed-* "$WORK"/db-* "$WORK"/migrate* "$WORK/old-assets"
     review
     mkdir -p "$WORK/state/$1" "$WORK/containers"
     echo "erp:v1" > "$WORK/state/$1/image"; : > "$WORK/state/$1/env"
@@ -200,7 +203,7 @@ erp() { # env from the caller; prints the exit status
     local rc=0
     [ -n "${KEEP_CALLS:-}" ] || : > "$WORK/calls"
     env W="$WORK" PATH="$WORK/bin:$PATH" SLOT_FILES="$WORK/files" ENV_FILE="$WORK/env" STATE_DIR="$WORK/state" UPSTREAM="$WORK/upstream.conf" \
-        NGINX_PID="$WORK/nginx.pid" MEMINFO="$WORK/meminfo" DOCKER_ROOT="$WORK" PUBLIC_DOMAIN="${DOMAIN-erp.example.com}" \
+        NGINX_PID="$WORK/nginx.pid" MEMINFO="$WORK/meminfo" OLD_ASSETS="$WORK/old-assets" DOCKER_ROOT="$WORK" PUBLIC_DOMAIN="${DOMAIN-erp.example.com}" \
         bash -c 'echo $$ > "$W/pid"; exec bash "$@"' _ "$SCRIPT" "$@" > "$WORK/out" 2>&1 || rc=$?
     cat "$WORK/out" >> "$WORK/all-output"
     echo "$rc"
@@ -247,10 +250,19 @@ for from in blue green; do
 done
 reset blue; echo 5 > "$WORK/jobs"
 check "R1 a job that ends in time is waited for" "0 $(echo "green blue:- green:wb phase:idle previous:blue broken-rules:0")" "$(erp release erp:v2) $(state)"
-reset blue; erp release erp:v2 > /dev/null; erp release erp:v3 > /dev/null
+reset blue; mkdir -p "$WORK/old-assets/assets"; touch -t 202001010000 "$WORK/old-assets/assets/ancient.js"; erp release erp:v2 > /dev/null
+kept="$WORK/old-assets/assets/frappe/dist/js"
+check "R1 the built files of the old slot are kept for open tabs, before the switch" "yes blue" "$(in_order '^assets blue' '^traffic green') $(cat "$kept/desk.bundle.blue.js")"
+check "R1 nginx can read them" "-rw-r--r-- drwxr-xr-x drwxr-xr-x" "$(ls -l "$kept/desk.bundle.blue.js" | cut -c1-10) $(ls -ld "$kept" | cut -c1-10) $(ls -ld "$WORK/old-assets" | cut -c1-10)"
+check "R1 files of long ago are removed" no "$([ -e "$WORK/old-assets/assets/ancient.js" ] && echo yes || echo no)"
+erp release erp:v3 > /dev/null
+check "R1 the files of two releases back are still there" "blue green" "$(cat "$kept/desk.bundle.blue.js") $(cat "$kept/desk.bundle.green.js")"
 check "R1 two releases in a row end in the first slot" "blue blue:wb green:- phase:idle previous:green broken-rules:0" "$(state)"
 check "R1 the image of the live release is recorded" "erp:v3" "$(cat "$WORK/state/blue/image")"
 check "R1 the settings of a slot are for root only" "-rw-------" "$(ls -l "$WORK/state/blue/env" | cut -c1-10)"
+reset blue
+check "R1 built files that cannot be kept do not stop a release" "0 1 green blue:- green:wb phase:idle previous:blue broken-rules:0" \
+    "$(FAIL_ON='assets/' erp release erp:v2) $(said 'were not kept') $(state)"
 reset blue
 check "R1 a setting that was not applied is reported, and the release stands" "0 1 green blue:- green:wb phase:idle previous:blue broken-rules:0" \
     "$(FAIL_ON='run --rm -T configure' erp release erp:v2) $(said 'a release setting was not applied') $(state)"
