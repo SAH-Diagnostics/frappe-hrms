@@ -40,6 +40,8 @@ on_exit() {
         echo "=== Slots, containers and last log lines ===" >&2
         sudo cat "$STATE_DIR/phase" "$UPSTREAM" >&2 || true
         sudo tail -n 60 "$STATE_DIR/last.log" >&2 || true
+        sudo journalctl -u nginx -n 20 -o cat --no-pager >&2 || true
+        sudo ss -Htanp "( sport = :80 or sport = :443 )" 2>&1 | head -10 >&2 || true
         docker ps --all >&2 || true
         for q in short default long; do
             echo "$q: $(docker exec erp-shared-queue-1 redis-cli LLEN "rq:queue:home-frappe-frappe-bench:$q") jobs waiting" >&2 || true
