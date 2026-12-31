@@ -93,7 +93,7 @@ echo
 
 echo "S4: slot.sh joins an existing site and never changes one"
 code="$(grep -vE '^[[:space:]]*#' "$D/slot.sh")"
-check "S4 slot.sh: never migrates, creates, installs, restores or fetches" 0 "$(grep -cE 'migrate|new-site|install-app|restore|fetch-from-bucket|reinstall' <<< "$code")"
+check "S4 slot.sh: never creates, installs, restores or fetches" 0 "$(grep -cE 'new-site|install-app|restore|fetch-from-bucket|reinstall' <<< "$code")"
 BENCH="$WORK/bench"
 SITE="$BENCH/sites/erp.example.com"
 mkdir -p "$SITE" "$BENCH/env/bin" "$WORK/bin" "$WORK/release"
@@ -170,6 +170,16 @@ for part in host_name enable-scheduler configure_mcp configure_2fa configure_mic
     check "S5 configure: when $part fails, the rest still runs and the run fails" "1 $settings" \
         "$(FAIL_ON=$part SITE_URL=https://erp.example.com slot configure) $(calls)"
 done
+echo
+
+echo "S5b: the database migration"
+check "S5b compose: it has a profile of its own and is never started again" "['migrate'] no" "$(q slot '[s["migrate"]["profiles"], s["migrate"]["restart"]]')"
+check "S5b slot.sh: only the migrate role migrates" "$(printf '%s\n' 'migrate_database() {' 'migrate || status=1' 'migrate_database ;;')" \
+    "$(grep migrate <<< "$code" | grep -v 'Usage' | sed -E 's/.*(migrate \|\|)/\1/; s/.*(migrate_database ;;)/\1/')"
+migration="$P migrate;$R/configure_mcp.py erp.example.com;"
+check "S5b migrate: the database, then the MCP endpoint off" "0 $migration" "$(slot migrate) $(calls)"
+check "S5b migrate: a migration that fails is reported, and MCP is still switched off" "1 $migration" "$(FAIL_ON='erp.example.com migrate' slot migrate) $(calls)"
+check "S5b migrate: MCP left on is a failure" "1 $migration" "$(FAIL_ON=configure_mcp slot migrate) $(calls)"
 echo
 
 echo "S6: the web server runs without Werkzeug's debugger"

@@ -12,6 +12,11 @@
 #   cutover              move background work and traffic to it; undone when a step fails
 #   release <image>      reconcile, preflight, start, verify, cutover
 #   rollback             go back to the previous release, from its stopped containers
+#   maintenance <image> <snapshot>
+#                        release a version the live one cannot share the database with: the site is
+#                        closed while the database is migrated, and there is no rollback
+#   reopen               after `maintenance` failed and the database was restored: open the site again,
+#                        on the release from before
 #   retire-legacy        stop the old single container once nobody needs to go back to it
 #   reconcile            after an interruption: one live slot, running the background services
 #
@@ -20,13 +25,14 @@
 # where they are. It must never be restarted while a slot is live. Its boot migrates the database and
 # copies S3 over the site files.
 #
-# The nginx upstream file is the only record of which slot is live.
+# The nginx upstream file is the only record of which slot is live. Which migration the database last
+# had is recorded in the database, so that restoring a snapshot takes that back too.
 #
 # Every line printed here ends up in a public Actions log. Compose, nginx and the containers can
 # print host names and settings, so their output goes to a root-only file on the box instead.
 set -uo pipefail
 
-SLOT_FILES="${SLOT_FILES:-/opt/app/docker}"   # compose.slot.yml and compose.shared.yml of the release
+SLOT_FILES="${SLOT_FILES:-/opt/app/docker}"   # compose files and release-compat.json of the release
 ENV_FILE="${ENV_FILE:-/opt/app/.env}"
 STATE_DIR="${STATE_DIR:-/var/lib/erp-slots}"
 UPSTREAM="${UPSTREAM:-/etc/nginx/conf.d/erp-upstream.conf}"
@@ -42,6 +48,7 @@ JOB_TIMEOUT="${JOB_TIMEOUT:-600}"       # how long a release waits for running j
 WORKER_TIMEOUT="${WORKER_TIMEOUT:-1560}" # above Frappe's longest queue, 1500 seconds
 DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-330}"   # above the vhost's proxy_read_timeout, 300 seconds
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-120}"
+MIGRATE_TIMEOUT="${MIGRATE_TIMEOUT:-1500}" # how long to wait for a migration; it is never stopped
 POLL="${POLL:-5}"
 
 BACKGROUND="scheduler files-push socketio worker"
@@ -116,16 +123,48 @@ fingerprint() { # $1 = image, or legacy
     timeout 120 docker run --rm --network none --entrypoint cat "$1" /home/frappe/release-fingerprint.txt 2>> "$LOG"
 }
 
-# Two releases with the same fingerprint need no migration between them, in either direction.
-same_schema() { # $1, $2 = images, or legacy
-    local a b
-    a="$(fingerprint "$1")" && b="$(fingerprint "$2")" && [ -n "$a" ] && [ -n "$b" ] \
-        || { no "the migration fingerprint of a release could not be read"; return 1; }
-    [ "$a" = "$b" ] || no "a database migration is needed between these two releases ($(diff <(echo "$a") <(echo "$b") | grep -c '^[<>]') differences), so they cannot share the database"
+# Two releases with the same schema id need no migration between them, in either direction.
+schema_id() { # $1 = image, or legacy
+    local text
+    text="$(fingerprint "$1")" && [ -n "$text" ] || { no "the migration fingerprint of a release could not be read"; return 1; }
+    sha256sum <<< "$text" | cut -c1-16
+}
+database_schema() { # $1 = live slot
+    local id=none
+    # The old container migrates at boot and records nothing.
+    if [ "$1" != legacy ]; then
+        id="$(task "$1" schema)" && [ -n "$id" ] || { no "the database could not be asked for its last migration"; return 1; }
+    fi
+    if [ "$id" = none ]; then schema_id "$(image_of "$1")"; else echo "$id"; fi
+}
+reviewed() { python3 "$SLOT_FILES/release_compat.py" "$SLOT_FILES/release-compat.json" "$1" "$2" 2>> "$LOG"; }
+# A release can run on a newer database than its own when that pair was reviewed.
+runs_on() { [ "$1" = "$2" ] || reviewed "$1" "$2" > /dev/null; } # $1 = schema of a release, $2 = of the database
+
+# Sets MIGRATION: none, reviewed (both releases work after it) or blocked.
+MIGRATION=blocked
+FROM_TO=""
+REHEARSAL=""
+find_migration() { # $1 = live slot, $2 = image, or legacy
+    local database old new
+    new="$(schema_id "$2")" && old="$(schema_id "$(image_of "$1")")" && database="$(database_schema "$1")" || return 1
+    FROM_TO="from $database to $new"
+    if runs_on "$new" "$database"; then
+        MIGRATION=none
+    elif [ "$1" != legacy ] && runs_on "$old" "$new" && REHEARSAL="$(reviewed "$database" "$new")"; then
+        MIGRATION=reviewed
+    else
+        MIGRATION=blocked
+    fi
+}
+may_share_database() { # $1 = live slot, $2 = image, or legacy
+    find_migration "$1" "$2" || return 1
+    [ "$MIGRATION" = blocked ] || return 0
+    no "a database migration is needed ($FROM_TO) that the live release was not shown to work with. Either add a reviewed entry to docker/release-compat.json, or release in a maintenance window with release_mode maintenance"
 }
 
-do_preflight() { # $1 = live slot, $2 = image; reports every reason, not only the first
-    local bad=0 api config free disk connections
+do_preflight() { # $1 = live slot, $2 = image, $3 = release|maintenance|closed; reports every reason, not only the first
+    local bad=0 api config free disk connections migration
     if [ "$1" != legacy ] && running "$LEGACY"; then
         no "$LEGACY still runs, kept for going back to it; run retire-legacy before the next release"; bad=1
     fi
@@ -146,13 +185,21 @@ do_preflight() { # $1 = live slot, $2 = image; reports every reason, not only th
     connections="$(task "$1" free-connections)"
     number "$connections" && [ "$connections" -ge "$MIN_CONNECTIONS" ] || { no "${connections:-unknown} free database connections, $MIN_CONNECTIONS needed"; bad=1; }
 
-    if [ -n "$(image_of "$1")" ]; then
-        same_schema "$(image_of "$1")" "$2" || bad=1
-    else
+    if [ -z "$(image_of "$1")" ]; then
         no "no record of the live release's image"; bad=1
+    elif [ "$3" = release ]; then
+        may_share_database "$1" "$2" || bad=1
+    elif [ "$3" = maintenance ]; then
+        find_migration "$1" "$2" || bad=1
+        [ "$MIGRATION" != none ] || { no "this release needs no migration, so there is no reason to close the site; release it normally"; bad=1; }
     fi
     [ "$bad" = 0 ] || return 1
-    say "✓ preflight passed: ${free} MB memory, ${disk} MB disk, $connections database connections free, no migration needed"
+    case "$3 $MIGRATION" in
+        "release none") migration="no migration needed" ;;
+        "release reviewed") migration="reviewed migration $FROM_TO (rehearsal: $REHEARSAL)" ;;
+        *) migration="the site is closed for the migration${FROM_TO:+ $FROM_TO}" ;;
+    esac
+    say "✓ preflight passed: ${free} MB memory, ${disk} MB disk, $connections database connections free, $migration"
 }
 
 do_start() { # $1 = slot, $2 = image
@@ -281,6 +328,35 @@ retire() { # $1 = slot; stopped, not removed: after a release these containers a
     quiet docker stop "$(box "$1" web)" && quiet docker stop "$(box "$1" cache)" || warn "$1 could not be stopped"
 }
 
+migrating() { running "$(box "$1" migrate)"; }
+
+# Waits for the migration container of a slot. Its exit status is still there after this script was
+# killed. Returns 2 while it runs: nothing may start or stop beside it, and killing it is worse.
+finish_migration() { # $1 = slot whose release migrates
+    local result
+    timeout "$MIGRATE_TIMEOUT" docker wait "$(box "$1" migrate)" > /dev/null 2>> "$LOG"
+    ! migrating "$1" || { no "the migration still runs after ${MIGRATE_TIMEOUT}s; it was not stopped. Run reconcile when it has ended"; return 2; }
+    result="$(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$(box "$1" migrate)" 2>> "$LOG")"
+    [ "$result" = "exited 0" ] || { no "the database migration did not complete (${result:-never started}); its output is in the journal of the server"; return 1; }
+    [ "$(task "$1" record-schema "$(schema_id "$(image_of "$1")")")" = recorded ] || { no "the finished migration could not be recorded"; return 1; }
+    say "✓ the database is migrated"
+}
+
+migrate() { # $1 = slot whose release migrates
+    local id
+    id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    # On the server first: reopen refuses a database that holds any id of this list.
+    echo "$id" >> "$STATE_DIR/migrations" && [ "$(task "$1" record-migration "$id")" = recorded ] || { no "the migration could not be recorded, so it was not started"; return 1; }
+    quiet compose "$1" --profile migrate up -d --no-deps --force-recreate migrate || { no "the migration could not be started"; return 1; }
+    finish_migration "$1"
+}
+
+# With the live release still answering, on the database of the new one.
+migrate_live() { # $1 = live slot, $2 = slot whose release migrates
+    migrate "$2" || return
+    save_cache "$1" && clear_cache "$1" && do_verify "$2"
+}
+
 configure() { quiet compose "$1" --profile configure run --rm -T configure || warn "a release setting was not applied; see $LOG on the server"; }
 
 # Waits until a queue has nothing queued and nothing running.
@@ -313,6 +389,7 @@ finish_first_move() { # traffic is on green
     quiet docker update --restart no "$LEGACY" || return 1
     # Requests that were open during the switch can still have queued a job there.
     wait_queue_empty legacy "$WORKER_TIMEOUT" && save_cache legacy && clear_cache green || return 1
+    [ "$(task green record-schema "$(schema_id "$(image_of green)")")" = recorded ] || return 1
     configure green
     start_background green && verify_live green || return 1
     echo legacy > "$STATE_DIR/previous"
@@ -413,9 +490,15 @@ do_rollback() { # $1 = slot to leave, $2 = slot to return to, already verified
     set_phase idle
 }
 
-do_cutover() { # $1 = live slot, $2 = verified candidate
+do_cutover() { # $1 = live slot, $2 = verified candidate, $3 = none|reviewed: the migration in between
     set_phase "cutover $1 $2"
-    if ! { stop_background "$1" release "$2" && save_cache "$1" && clear_cache "$2" && switch_traffic "$2"; }; then
+    if ! { stop_background "$1" release "$2" && save_cache "$1" && { [ "$3" = none ] || migrate_live "$1" "$2"; } \
+        && clear_cache "$2" && switch_traffic "$2"; }; then
+        if [ "$3" != none ]; then
+            ! migrating "$2" || { no "$1 is live, without background work until the migration has ended and reconcile has run"; return 1; }
+            # The database can be partly migrated, and the live release remembers how it was.
+            save_cache "$1" && clear_cache "$1" || warn "$1 may show old data for a while"
+        fi
         if start_background "$1"; then
             retire "$2"
             set_phase idle
@@ -445,6 +528,95 @@ do_cutover() { # $1 = live slot, $2 = verified candidate
     return 1
 }
 
+# A maintenance release. The phase says what the database is:
+#   maintenance   as it was, so the old release can be opened again
+#   migrating     unknown: the site stays closed until a migration completes or a snapshot is restored
+#   opening       migrated: only the new release can be opened
+site_answers() { [ "$(http --resolve "$PUBLIC_DOMAIN:443:127.0.0.1" "https://$PUBLIC_DOMAIN/login")" = "$1" ]; }
+
+close_site() { # $1 = live slot
+    local waited=0
+    [ "$(task "$1" close-site)" = closed ] || { no "the site could not be closed"; return 1; }
+    # Frappe reads the setting again after a minute.
+    until site_answers 503; do
+        [ "$waited" -lt "$VERIFY_TIMEOUT" ] || { no "the site still answers"; return 1; }
+        sleep "$POLL"
+        waited=$((waited + POLL))
+    done
+    # Requests from before that moment can still write. A reload waits for them.
+    reload_nginx || return 1
+    say "✓ the site is closed, and nothing has written to the database since $(date -u +%FT%TZ)"
+}
+
+open_old() { # $1 = live slot, $2 = the other; the database is as it was
+    set_phase "maintenance $1 $2"
+    clear_cache "$1" && [ "$(task "$1" open-site)" = opened ] && start_background "$1" && verify_live "$1" || return 1
+    retire "$2"
+    rm -f "$STATE_DIR/previous" "$STATE_DIR/migrations" "$STATE_DIR/snapshot"
+    set_phase idle
+}
+
+stays_closed() {
+    no "THE SITE STAYS CLOSED. Either run release_mode maintenance again with a release that corrects this, or restore the database to the moment the site was closed (snapshot $(cat "$STATE_DIR/snapshot" 2> /dev/null)) and run release_mode reopen"
+}
+
+open_new() { # $1 = live slot, closed; $2 = slot whose release migrated the database
+    set_phase "opening $1 $2"
+    clear_cache "$2" && do_verify "$2" && switch_traffic "$2" || { stays_closed; return 1; }
+    configure "$2"
+    start_background "$2" || { no "$2 is live, but its background services did not start; run reconcile"; return 1; }
+    retire "$1"
+    rm -f "$STATE_DIR/previous" "$STATE_DIR/migrations" "$STATE_DIR/snapshot"
+    set_phase idle
+    verify_live "$2" || { no "there is no way back to $1: release a correction"; return 1; }
+    say "✓ released after maintenance: $2 is live; $1 cannot run on this database, so there is no rollback"
+}
+
+migrate_closed() { # $1 = live slot, closed; $2 = slot whose release migrates
+    set_phase "migrating $1 $2"
+    migrate "$2" || { migrating "$2" || stays_closed; return 1; }
+    open_new "$1" "$2"
+}
+
+do_maintenance() { # $1 = live slot, $2 = verified candidate
+    rm -f "$STATE_DIR/migrations"
+    set_phase "maintenance $1 $2"
+    if ! { stop_background "$1" release "$2" && close_site "$1" && save_cache "$1"; }; then
+        if open_old "$1" "$2"; then no "the release was abandoned before the migration; $1 is live and does all the work"; else no "$1 could not be opened again; run reconcile"; fi
+        return 1
+    fi
+    migrate_closed "$1" "$2"
+}
+
+do_reconcile_maintenance() { # $1 = live slot, $2 = the other, $3 = phase
+    local result=0
+    load_live_slot || return 1
+    # At boot they can still be starting. The closed one answers 503, so its health says nothing.
+    quiet docker start "$(box "$1" cache)" "$(box "$1" web)" "$(box "$2" cache)" "$(box "$2" web)"
+    ! running "$(box "$2" web)" || wait_healthy "$(box "$2" web)" || warn "$2 is not healthy"
+    case "$3" in
+        maintenance\ *) open_old "$1" "$2" && say "✓ $1 is open again; the database was not migrated" ;;
+        opening\ *) open_new "$1" "$2" ;;
+        migrating\ *)
+            finish_migration "$2" || result=$?
+            case "$result" in
+                0) open_new "$1" "$2" ;;
+                1) stays_closed ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+}
+
+do_reopen() { # $1 = live slot, $2 = the other
+    local id
+    ! migrating "$2" || { no "the migration still runs"; return 1; }
+    id="$(task "$1" last-migration)"
+    [ -n "$id" ] || { no "the database does not answer"; return 1; }
+    ! grep -qsxF -- "$id" "$STATE_DIR/migrations" || { no "the database still holds the migration that failed. Restore it first: $1 cannot run on it"; return 1; }
+    open_old "$1" "$2" && say "✓ $1 is open again on the restored database"
+}
+
 do_reconcile() { # $1 = live slot, from nginx
     local idle phase
     idle="$(other "$1")"
@@ -453,9 +625,16 @@ do_reconcile() { # $1 = live slot, from nginx
         do_reconcile_legacy "$1" "$phase"
         return
     fi
+    case "$phase" in
+        "maintenance $1 "* | "migrating $1 "* | "opening $1 "*) do_reconcile_maintenance "$1" "$idle" "$phase"; return ;;
+    esac
     if ! running "$(box "$1" web)"; then
         quiet docker start "$(box "$1" cache)" "$(box "$1" web)"
         wait_healthy "$(box "$1" web)" || { no "$1 is live in nginx but does not start"; return 1; }
+    fi
+    if [ "$phase" = "cutover $1 $idle" ] && exists "$(box "$idle" migrate)"; then
+        finish_migration "$idle" || [ $? != 2 ] || return 1
+        save_cache "$1" && clear_cache "$1" || warn "$1 may show old data for a while"
     fi
     [ "$phase" = idle ] || load_live_slot || return 1
     if [ -n "$(background_of "$idle")" ]; then
@@ -465,7 +644,7 @@ do_reconcile() { # $1 = live slot, from nginx
         save_cache "$idle" || warn "continuing: background work has to restart"
         clear_cache "$1" || warn "$1 may show old data for a while"
     fi
-    [ "$phase" != "cutover $idle $1" ] || configure "$1"
+    case "$phase" in "cutover $idle $1" | "opening $idle $1") configure "$1" ;; esac
     if [ "$(background_of "$1" | wc -l)" -ne "$(wc -w <<< "$BACKGROUND")" ]; then
         start_background "$1" || return 1
     else
@@ -488,21 +667,27 @@ start_previous() { # $1 = live slot
     target="$(cat "$STATE_DIR/previous" 2> /dev/null)"
     if [ "$target" = legacy ]; then
         running "$LEGACY" || { no "$LEGACY has stopped. Starting it again is not a rollback: it would migrate the database and copy S3 over the site files"; return 1; }
-        same_schema "$(image_of "$1")" legacy
+        may_share_database "$1" legacy && [ "$MIGRATION" = none ]
         return
     fi
     [ "$target" = "$(other "$1")" ] && exists "$(box "$target" web)" || { no "there is no previous release to go back to"; return 1; }
-    same_schema "$(cat "$STATE_DIR/$1/image")" "$(cat "$STATE_DIR/$target/image")" || return 1
+    find_migration "$1" "$(image_of "$target")" || return 1
+    [ "$MIGRATION" = none ] || { no "the database was migrated since, and the previous release was not shown to work on it"; return 1; }
     quiet docker start "$(box "$target" cache)" && quiet docker start "$(box "$target" web)" \
         && wait_healthy "$(box "$target" web)" || { no "the previous release does not start"; return 1; }
 }
 
 command="${1:-}"
 image="${2:-}"
+snapshot="${3:-}"
 case "$command" in
-    status | verify | cutover | rollback | reconcile | retire-legacy) ;;
+    status | verify | cutover | rollback | reconcile | retire-legacy | reopen) ;;
+    maintenance)
+        [[ "$image" =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+$ && "$snapshot" =~ ^[A-Za-z][A-Za-z0-9:-]{0,254}$ ]] \
+            || fail "usage: $0 maintenance <image:tag> <id of a database snapshot made just before>"
+        ;;
     preflight | start | release) [[ "$image" =~ ^[a-z0-9][a-z0-9._/-]*:[A-Za-z0-9._-]+$ ]] || fail "usage: $0 $command <image:tag>" ;;
-    *) fail "usage: $0 status|preflight|start|verify|cutover|release|rollback|reconcile|retire-legacy" ;;
+    *) fail "usage: $0 status|preflight|start|verify|cutover|release|rollback|maintenance|reopen|reconcile|retire-legacy" ;;
 esac
 
 umask 077
@@ -513,13 +698,17 @@ if [ "$command" != status ]; then
     : > "$LOG"
 fi
 live="$(live_slot)" || exit 1
-case "$command" in cutover | release | rollback | reconcile) [ -n "$PUBLIC_DOMAIN" ] || fail "PUBLIC_DOMAIN is required to check the public site" ;; esac
+case "$command" in cutover | release | rollback | maintenance | reopen | reconcile) [ -n "$PUBLIC_DOMAIN" ] || fail "PUBLIC_DOMAIN is required to check the public site" ;; esac
 phase="$(cat "$STATE_DIR/phase" 2> /dev/null || echo idle)"
 case "$command" in
     start | cutover | rollback | retire-legacy) [ "$phase" = idle ] || fail "an earlier run stopped part-way ($phase); run reconcile first" ;;
 esac
 candidate="$(other "$live")"
-move() { if [ "$live" = legacy ]; then do_first_move; else do_cutover "$live" "$candidate"; fi; }
+move() { if [ "$live" = legacy ]; then do_first_move; else do_cutover "$live" "$candidate" "$MIGRATION"; fi; }
+repair() {
+    do_reconcile "$live" || return 1
+    [ "$(live_slot)" = "$live" ] || no "the earlier maintenance release has been completed instead of this one; start this one again"
+}
 
 case "$command" in
     status)
@@ -529,15 +718,15 @@ case "$command" in
             say "$slot: web $(running "$(box "$slot" web)" && echo running || echo stopped), background: $(background_of "$slot" | xargs | sed 's/^$/none/')"
         done
         ;;
-    preflight) do_preflight "$live" "$image" || exit 1 ;;
+    preflight) do_preflight "$live" "$image" release || exit 1 ;;
     start) do_start "$candidate" "$image" || exit 1 ;;
     verify) do_verify "$candidate" || exit 1 ;;
     cutover)
         exists "$(box "$candidate" web)" || fail "no release was started in $candidate"
-        same_schema "$(image_of "$live")" "$(image_of "$candidate")" && do_verify "$candidate" && move || exit 1
+        may_share_database "$live" "$(image_of "$candidate")" && do_verify "$candidate" && move || exit 1
         ;;
     release)
-        do_reconcile "$live" && do_preflight "$live" "$image" || exit 1
+        repair && do_preflight "$live" "$image" release || exit 1
         if ! { do_start "$candidate" "$image" && do_verify "$candidate"; }; then
             quiet compose "$candidate" stop
             fail "the new release is not healthy; $live was not touched"
@@ -550,6 +739,33 @@ case "$command" in
         do_verify "$target" || exit 1
         if [ "$target" = legacy ]; then do_move_back; else do_rollback "$live" "$target"; fi || fail "the rollback did not finish; run reconcile"
         say "✓ rolled back: $target is live"
+        ;;
+    maintenance)
+        [ "$live" != legacy ] || fail "the first move cannot carry a migration; release this version in place first"
+        case "$phase" in
+            "migrating $live "* | "opening $live "*)
+                ! migrating "$candidate" || fail "the migration of the earlier run is still going; run reconcile when it has ended"
+                quiet compose "$candidate" --profile '*' stop
+                echo "$snapshot" > "$STATE_DIR/snapshot"
+                set_phase "migrating $live $candidate"
+                # Not verified first: the new release may not work on a half migrated database.
+                do_preflight "$live" "$image" closed && do_start "$candidate" "$image" || { stays_closed; exit 1; }
+                migrate_closed "$live" "$candidate" || exit 1
+                ;;
+            *)
+                repair && do_preflight "$live" "$image" maintenance || exit 1
+                if ! { do_start "$candidate" "$image" && do_verify "$candidate"; }; then
+                    quiet compose "$candidate" stop
+                    fail "the new release is not healthy; $live was not touched"
+                fi
+                echo "$snapshot" > "$STATE_DIR/snapshot"
+                do_maintenance "$live" "$candidate" || exit 1
+                ;;
+        esac
+        ;;
+    reopen)
+        case "$phase" in "migrating $live "* | "opening $live "*) ;; *) fail "the site is not closed by an unfinished maintenance release" ;; esac
+        do_reopen "$live" "$candidate" || exit 1
         ;;
     retire-legacy) do_retire_legacy "$live" || exit 1 ;;
     reconcile) do_reconcile "$live" || exit 1 ;;

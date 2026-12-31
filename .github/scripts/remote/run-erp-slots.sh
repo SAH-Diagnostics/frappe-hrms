@@ -5,7 +5,7 @@
 # The runner pipes this in; erp-slots.sh is already installed as $ERP_SLOTS.
 #
 #   make-room <MB>                    remove old release images; fail when a new one of this size does not fit
-#   start <domain> <command> [image]  start one erp-slots.sh command as a systemd unit, and return
+#   start <domain> <command> [args]   start one erp-slots.sh command as a systemd unit, and return
 #   poll <line>                       what it printed from that line on, then "@status running|lost|<exit status>"
 #
 # sudo and systemd errors can carry the host name and this output is public, so they are not shown.

@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
 # Tests for .github/scripts/remote/erp-slots.sh: which steps run, in which order, and what is left
 # after a failure or an interruption. Docker, nginx and curl are stubs that keep state, so a step
-# that is only logged but has no effect fails here. Three rules are watched on every call:
+# that is only logged but has no effect fails here. Four rules are watched on every call:
 #   TWO-BACKGROUNDS  both slots run a background service at the same time
 #   LEGACY-STARTED   the old single container is started again, which would migrate and copy S3 back
 #   SITE-DOWN        nginx sends requests to a slot whose web server is stopped
+#   WRONG-DATABASE   after a migration that only the new release can use, the old one is open or works
 set -uo pipefail
 # Each part has its own state, so without an argument they run side by side.
 PART="${1:-}"
 if [ -z "$PART" ]; then
     outputs="$(mktemp -d)"
     trap 'rm -rf "$outputs"' EXIT
-    printf '%s\n' R1 R2 R3 R4 R5 R6 R7 R8 R9 | xargs -P 4 -I{} sh -c 'bash "$1" "$2" > "$3/$2" 2>&1; :' _ "$0" {} "$outputs"
+    printf '%s\n' R13 R6 R9 R12 R8 R11 R10 R4 R2 R1 R3 R5 R7 | xargs -P 8 -I{} sh -c 'bash "$1" "$2" > "$3/$2" 2>&1; :' _ "$0" {} "$outputs"
     cat "$outputs"/*
     passed="$(cat "$outputs"/* | grep -c '^  PASS ')"
     failed="$(cat "$outputs"/* | grep -c '^  FAIL ')"
     finished="$(cat "$outputs"/* | grep -c '^part finished$')"
     echo "-----------------------------------------"
-    echo "passed: $passed   failed: $failed   parts finished: $finished of 9"
-    [ "$failed" -eq 0 ] && [ "$finished" -eq 9 ]
+    echo "passed: $passed   failed: $failed   parts finished: $finished of 13"
+    [ "$failed" -eq 0 ] && [ "$finished" -eq 13 ]
     exit
 fi
 
@@ -52,6 +53,9 @@ def rules():
     if ":8001;" in (W / "loaded").read_text(): live = "erp-green-web-1"
     else: live = "erp-blue-web-1" if (C / "erp-blue-web-1").exists() else LEGACY
     if not up(live) and not os.environ.get("REBOOTED"): log("SITE-DOWN")
+    if (W / "migrated").exists() and not (W / "reviewed").exists():
+        old = "blue" if (W / "migrated").read_text() == "green" else "green"
+        if (live == f"erp-{old}-web-1" and not (W / f"closed-{old}").exists()) or any(up(f"erp-{old}-{b}-1") for b in BG): log("WRONG-DATABASE")
 def finish(code=0, out=""):
     rules()
     if out: print(out)
@@ -67,6 +71,7 @@ if a[0] == "inspect":
     if not (C / n).exists(): sys.exit(1)
     if "Hostname" in line: print(f"host-of-{n} 2026-01-01T00:00:00.123456789Z")
     if "Running" in line: print("true" if up(n) else "false")
+    if "ExitCode" in line: print("running 0" if up(n) else "exited " + (W / "migrate-exit").read_text())
     if "Health" in line: print("healthy" if up(n) else "starting")
     sys.exit(0)
 if a[0] == "image": sys.exit(0 if a[-1] in (W / "images").read_text().split() else 1)
@@ -81,6 +86,7 @@ if a[0] in ("start", "stop"):
     finish()
 if a[0] == "exec" and "redis-cli" in a: log("queue " + ("suspend" if "SET" in a else "resume")); sys.exit(0)
 if a[0] == "update": log(line); (W / "policy").write_text(a[2]); sys.exit(0)
+if a[0] == "wait": log(line); sys.exit(0 if (C / a[1]).exists() else 1)
 if a[0] == "exec":
     n = next(x for x in a if x.startswith("erp-") or x == LEGACY); t = "workers" if "workers" in a else a[-1]
     if not up(n): sys.exit(1)
@@ -96,7 +102,12 @@ if a[0] == "exec":
     if t == "resume-scheduler": log("unpause " + slot); (W / "paused").unlink(missing_ok=True); rules(); print("resumed"); sys.exit(0)
     if t == "running-jobs":
         left = int((W / "jobs").read_text()); (W / "jobs").write_text(str(max(left - 1, 0) if left < 900 else left)); print(1 if left else 0); sys.exit(0)
+    if a[-2] in ("record-schema", "record-migration"): log(f"{a[-2]} {slot}"); (W / ("db" + a[-2][6:])).write_text(t); print("recorded"); sys.exit(0)
     log(f"{t} {slot}")
+    if t in ("schema", "last-migration"):
+        f = W / {"schema": "db-schema", "last-migration": "db-migration"}[t]; print(f.read_text() if f.exists() else "none"); sys.exit(0)
+    if t == "close-site": (W / f"closed-{slot}").touch(); print("closed"); sys.exit(0)
+    if t == "open-site": (W / f"closed-{slot}").unlink(missing_ok=True); rules(); print("opened"); sys.exit(0)
     print({"workers": int(a[-2:] == [f"host-of-erp-{slot}-worker-1", "2026-01-01T00:00:00.123456789Z"] and up(f"erp-{slot}-worker-1") and not os.environ.get("NO_WORKER") == slot), "free-connections": os.environ.get("CONNECTIONS", "80"),
            "files": os.environ.get("FILES", "public:ok private:ok"), "save-cache": "saved", "clear-cache": "cleared"}[t]); sys.exit(0)
 if a[0] == "compose":
@@ -104,8 +115,12 @@ if a[0] == "compose":
     s = os.environ["SLOT"]; log(f"compose {s} " + " ".join(x for x in a[5:]))
     if "down" in a:
         for f in C.glob(f"erp-{s}-*"): f.unlink()
+        (W / f"closed-{s}").unlink(missing_ok=True)
     elif "stop" in a:
         for f in C.glob(f"erp-{s}-*"): f.write_text("stopped")
+    elif "migrate" in a:
+        put(f"erp-{s}-migrate-1", "running" if os.environ.get("STILL_MIGRATING") else "stopped")
+        (W / "migrate-exit").write_text(os.environ.get("MIGRATE_EXIT", "0")); (W / "migrated").write_text(s)
     elif "up" in a:
         for n in WEB + (BG if "background" in a else []): put(f"erp-{s}-{n}-1", "running")
     finish()
@@ -135,6 +150,8 @@ box="erp-$slot-web-1"
 code=200
 [ "$(cat "$W/containers/$box" 2> /dev/null)" = running ] || code=502
 [ "${BROKEN:-}" != "$slot" ] || code=500
+[ "${BROKEN_AFTER:-}" != "$slot" ] || [ ! -e "$W/migrated" ] || code=500
+[ ! -e "$W/closed-$slot" ] || [ -n "${NEVER_CLOSES:-}" ] || code=503
 [[ "$url" != https://* ]] || [ "${BROKEN_PUBLIC:-}" != "$slot" ] || code=500
 [[ "$url" != *.css ]] || code="${ASSET:-$code}"
 [[ "$url" != */api/v2/mcp ]] || code="${MCP:-404}"
@@ -149,14 +166,25 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$WORK/bin/pgrep"
 sed -i.bak "1s|.*|#!$(python3 -c 'import sys; print(sys.executable)') -IS|" "$WORK/bin/docker" && rm "$WORK/bin/docker.bak"
 chmod +x "$WORK"/bin/*
 echo "secret=1" > "$WORK/env"
-cp "$REPO_ROOT/docker/slot_task.py" "$REPO_ROOT/docker/release_fingerprint.py" "$WORK/files/"
+cp "$REPO_ROOT/docker/slot_task.py" "$REPO_ROOT/docker/release_fingerprint.py" "$REPO_ROOT/docker/release_compat.py" "$WORK/files/"
 : > "$WORK/files/compose.slot.yml"; : > "$WORK/files/compose.shared.yml"
 echo 1 > "$WORK/nginx.pid"
 
 BG="files-push scheduler socketio worker"
+id_of() { printf 'app frappe v16\n%s\n' "$1" | sha256sum | cut -c1-16; }
+review() { # pairs like same:new, from and to; writes the reviewed migrations
+    local pair list=""
+    rm -f "$WORK/reviewed"
+    for pair in "$@"; do
+        list="$list${list:+, }{\"from\": \"$(id_of "${pair%:*}")\", \"to\": \"$(id_of "${pair#*:}")\", \"both_versions_work\": \"test\"}"
+        touch "$WORK/reviewed"
+    done
+    echo "{\"reviewed\": [$list]}" > "$WORK/files/release-compat.json"
+}
 reset() { # $1 = live slot
     local s
-    rm -rf "$WORK/state" "$WORK/containers" "$WORK/paused" "$WORK/policy" "$WORK"/pending-*
+    rm -rf "$WORK/state" "$WORK/containers" "$WORK/paused" "$WORK/policy" "$WORK"/pending-* "$WORK"/closed-* "$WORK"/db-* "$WORK"/migrate*
+    review
     mkdir -p "$WORK/state/$1" "$WORK/containers"
     echo "erp:v1" > "$WORK/state/$1/image"; : > "$WORK/state/$1/env"
     for s in cache web $BG; do printf running > "$WORK/containers/erp-$1-$s-1"; done
@@ -189,7 +217,7 @@ state() { # live slot, then what each slot runs: w = web, b = every background s
         line="$line $s:${x:--}"
     done
     cmp -s "$WORK/upstream.conf" "$WORK/loaded" || line="$line nginx-not-reloaded"
-    echo "$line phase:$(cut -d' ' -f1 "$WORK/state/phase" 2> /dev/null || echo idle) previous:$(cat "$WORK/state/previous" 2> /dev/null || echo none) broken-rules:$(grep -cE '^(TWO-BACKGROUNDS|LEGACY-STARTED|SITE-DOWN)$' "$WORK/calls")"
+    echo "$line phase:$(cut -d' ' -f1 "$WORK/state/phase" 2> /dev/null || echo idle) previous:$(cat "$WORK/state/previous" 2> /dev/null || echo none) broken-rules:$(grep -cE '^(TWO-BACKGROUNDS|LEGACY-STARTED|SITE-DOWN|WRONG-DATABASE)$' "$WORK/calls")"
 }
 at() { grep -nE -m1 -- "$1" "$WORK/calls" | cut -d: -f1; }
 in_order() { # patterns, each first found after the one before
@@ -368,7 +396,7 @@ reset blue; check "R7 status changes nothing" "0 1 0" "$(erp status) $(said '^li
 check "R7 no container output or setting is printed" 0 "$(grep -cE 'secret' "$WORK/all-output")"
 check "R7 it goes to a root-only file (non-vacuous)" "yes -rw-------" "$(reset blue; erp release erp:v2 > /dev/null; grep -q secret-from-a-container "$WORK/state/last.log" && echo yes) $(ls -l "$WORK/state/last.log" | cut -c1-10)"
 code="$(grep -vE '^[[:space:]]*#' "$SCRIPT")"
-check "R7 the script never flushes Redis, migrates, force-kills or removes a volume" 0 "$(grep -cE -i 'flushall|flushdb|(bench|frappe|--site) .*migrate|docker (kill|rm)|--volumes|down.* -v|prune' <<< "$code")"
+check "R7 the script never flushes Redis, force-kills or removes a volume" 0 "$(grep -cE -i 'flushall|flushdb|docker (kill|rm)|--volumes|down.* -v|prune' <<< "$code")"
 echo
 fi
 
@@ -455,6 +483,152 @@ cut_move rollback 'update --restart unless-stopped' "$on_legacy"
 cut_move rollback 'resume-scheduler' "$on_legacy"
 cut_move rollback 'stop erp-green-web' "$on_legacy"
 legacy; check "R9 nothing to repair on a server without slots" "0 $on_legacy 0" "$(erp reconcile) $(state) $(old) $(grep -cE '^(start|stop|compose|pause|unpause|update)' "$WORK/calls")"
+echo
+fi
+
+if [ "$PART" = R10 ]; then
+echo "R10: a release with a reviewed migration"
+export SCHEMA_v2=new
+moved="green blue:- green:wb phase:idle previous:blue broken-rules:0"
+reset blue; review same:new
+check "R10 it goes live without closing the site" "0 $moved 0" "$(erp release erp:v2) $(state) $(grep -c '^close-site' "$WORK/calls")"
+check "R10 the migration runs after the old work stopped and before the switch" yes "$(in_order '^stop -t 1560 erp-blue-worker' '^save-cache blue' '^record-migration green' '^compose green .*migrate up' '^wait erp-green-migrate-1' \
+    '^record-schema green' '^save-cache blue' '^clear-cache blue' '^clear-cache green' '^traffic green' '^compose green .*background')"
+check "R10 the rollback runs the old release on the new database" "0 $back" "$(erp rollback) $(state)"
+check "R10 the same release again needs no second migration" "0 $moved 0" "$(erp release erp:v2) $(state) $(grep -c 'migrate up' "$WORK/calls")"
+reset blue; review same:other
+check "R10 an entry for another pair does not count" "1 1 $untouched" "$(erp release erp:v2) $(said "from $(id_of same) to $(id_of new)") $(state)"
+check "R10 and the refusal names both ways out" "1 1" "$(said 'docker/release-compat.json') $(said 'release_mode maintenance')"
+reset blue; review new:same
+check "R10 a return to a release from before a reviewed migration runs without migrating back" "0 $moved 0" "$(erp release erp:v2) $(state) $(grep -c 'migrate up' "$WORK/calls")"
+reset blue; echo '{"reviewed": [{}]}' > "$WORK/files/release-compat.json"
+check "R10 a file of entries with a mistake allows nothing" "1 $untouched" "$(erp release erp:v2) $(state)"
+reset blue; review same:new
+check "R10 the migration fails: the old release works on, with its cache read again" "1 $back 0 yes" \
+    "$(MIGRATE_EXIT=1 erp release erp:v2) $(state) $(grep -c '^traffic' "$WORK/calls") $(in_order '^wait' '^clear-cache blue' '^start .*erp-blue-worker')"
+check "R10 and a later attempt can migrate" "0 $moved 1" "$(erp release erp:v2) $(state) $(grep -c 'migrate up' "$WORK/calls")"
+reset blue; review same:new
+check "R10 the new release does not work on the migrated database: never switched to" "1 $back 0" "$(BROKEN_AFTER=green erp release erp:v2) $(state) $(grep -c '^traffic' "$WORK/calls")"
+reset blue; review same:new
+check "R10 the public site fails after the switch: undone" "1 $back" "$(BROKEN_PUBLIC=green erp release erp:v2) $(state)"
+reset blue; review same:new
+check "R10 a migration that outlasts the wait is left alone, with no background work beside it" "1 1 blue blue:w green:w phase:cutover previous:none broken-rules:0" \
+    "$(STILL_MIGRATING=1 erp release erp:v2) $(said 'was not stopped') $(state)"
+check "R10 reconcile waits for it too" "1 blue blue:w green:w phase:cutover previous:none broken-rules:0" "$(erp reconcile) $(state)"
+printf stopped > "$WORK/containers/erp-green-migrate-1"
+check "R10 and repairs the slots once it has ended" "0 $back" "$(erp reconcile) $(state)"
+for step in 'record-migration' 'migrate up' 'wait erp-green-migrate' 'record-schema'; do
+    reset blue; review same:new; KILL_AT="$step" erp release erp:v2 > /dev/null
+    check "R10 killed at '$step': the script died there" KILLED "$(tail -1 "$WORK/calls")"
+    check "R10 killed at '$step': one live slot with all the work" "0 $back" "$(erp reconcile) $(state)"
+done
+reset blue; review same:new; erp release erp:v2 > /dev/null; erp rollback > /dev/null
+export SCHEMA_v3=newer
+review same:new same:newer
+check "R10 after a rollback, a migration counts from what the database has" "1 1" "$(erp release erp:v3) $(said "from $(id_of new) to $(id_of newer)")"
+review same:new new:newer
+check "R10 and the live release has to work with it as well" "1 1" "$(erp release erp:v3) $(said "from $(id_of new) to $(id_of newer)")"
+review same:new new:newer same:newer
+check "R10 both reviewed: it is released" "0 1" "$(erp release erp:v3) $(grep -c 'migrate up' "$WORK/calls")"
+reset blue; review same:new; FAIL_ON='erp-blue-web-1.* schema' check "R10 a database that cannot be asked is not taken for an unchanged one" "1 1" \
+    "$(FAIL_ON='erp-blue-web-1.* schema' erp release erp:v2) $(said 'could not be asked for its last migration')"
+unset SCHEMA_v2 SCHEMA_v3
+echo
+fi
+
+if [ "$PART" = R11 ] || [ "$PART" = R12 ] || [ "$PART" = R13 ]; then
+export SCHEMA_v2=new SCHEMA_v3=new
+closed() { [ -e "$WORK/closed-$1" ] && echo closed || echo open; }
+restore() { rm -f "$WORK"/db-* "$WORK/migrated"; }
+done_green="green blue:- green:wb phase:idle previous:none broken-rules:0"
+shut="blue blue:w green:w phase:migrating previous:none broken-rules:0 closed"
+fail_it() { reset blue; MIGRATE_EXIT=1 erp maintenance erp:v2 snap-1; }
+fi
+
+if [ "$PART" = R11 ]; then
+echo "R11: a release in a maintenance window"
+reset blue
+check "R11 the new release is live, with no way back" "0 $done_green" "$(erp maintenance erp:v2 snap-1) $(state)"
+check "R11 nothing writes when the migration starts, and the site opens only after it" yes "$(in_order '^compose green up' '^stop erp-blue-scheduler' '^stop -t 1560 erp-blue-worker' '^close-site blue' '^traffic blue' '^save-cache blue' \
+    '^record-migration green' '^compose green .*migrate up' '^wait erp-green-migrate-1' '^record-schema green' '^clear-cache green' '^traffic green' '^compose green .*background')"
+check "R11 the moment to restore to is printed" 1 "$(said 'nothing has written to the database since 2')"
+check "R11 a rollback is refused" "1 $done_green" "$(erp rollback) $(state)"
+rm "$WORK/migrated"   # v3 can use the new database too
+check "R11 the next normal release needs no migration" "0 blue blue:wb green:- phase:idle previous:green broken-rules:0 open" "$(erp release erp:v3) $(state) $(closed green)"
+for bad in '' '1' 'x;reboot' '--x'; do
+    reset blue; check "R11 '$bad' is not a snapshot" "1 0" "$(erp maintenance erp:v2 "$bad") $(grep -c . "$WORK/calls")"
+done
+reset blue; check "R11 a release without a migration does not close the site" "1 1 $untouched" "$(SCHEMA_v2=same erp maintenance erp:v2 snap-1) $(said 'no reason to close the site') $(state)"
+reset blue; check "R11 too little disk: nothing is closed" "1 $untouched open" "$(DISK=100 erp maintenance erp:v2 snap-1) $(state) $(closed blue)"
+reset blue; check "R11 a new release that is not healthy: nothing is closed" "1 $untouched open 0" "$(BROKEN=green erp maintenance erp:v2 snap-1) $(state) $(closed blue) $(grep -c '^close-site' "$WORK/calls")"
+reset blue; echo 999 > "$WORK/jobs"
+check "R11 a job that does not end: abandoned, nothing migrated" "1 $untouched open 0" "$(JOB_TIMEOUT=20 erp maintenance erp:v2 snap-1) $(state) $(closed blue) $(grep -c 'migrate up' "$WORK/calls")"
+reset blue
+check "R11 a site that goes on answering is not migrated" "1 1 $untouched open 0" "$(NEVER_CLOSES=1 erp maintenance erp:v2 snap-1) $(said 'the site still answers') $(state) $(closed blue) $(grep -c 'migrate up' "$WORK/calls")"
+rm -rf "$WORK/state" "$WORK"/containers/*; reset blue; rm -rf "$WORK/state" "$WORK"/containers/*; printf running > "$WORK/containers/docker-frappe-1"
+check "R11 the first move cannot carry a migration" "1 1" "$(erp maintenance erp:v2 snap-1) $(said 'the first move cannot carry a migration')"
+reset blue; review same:new
+check "R11 a reviewed migration can still be done in a window" "0 $done_green" "$(erp maintenance erp:v2 snap-1) $(state)"
+reset blue
+check "R11 the public site fails at the end: reported, and a correction can be released" "1 1 $done_green 0" \
+    "$(BROKEN_PUBLIC=green erp maintenance erp:v2 snap-1) $(said 'release a correction') $(state) $(erp release erp:v3)"
+echo
+fi
+
+if [ "$PART" = R12 ]; then
+echo "R12: a maintenance release that fails"
+check "R12 the migration fails: the site stays closed" "1 1 $shut" "$(fail_it) $(said 'STAYS CLOSED.*snap-1') $(state) $(closed blue)"
+check "R12 a repair or a reboot does not open it" "1 $shut" "$(MIGRATE_EXIT=1 erp reconcile) $(state) $(closed blue)"
+check "R12 nor does a normal release or a rollback" "1 1 $shut" "$(erp release erp:v3) $(erp rollback) $(state) $(closed blue)"
+check "R12 it is not opened on a database that was not restored" "1 1 $shut" "$(erp reopen) $(said 'Restore it first') $(state) $(closed blue)"
+check "R12 nor when the database does not answer" "1 1 $shut" "$(FAIL_ON='last-migration' erp reopen) $(said 'does not answer') $(state) $(closed blue)"
+restore; check "R12 once restored, the old release is open with all the work" "0 $untouched open" "$(erp reopen) $(state) $(closed blue)"
+check "R12 and the next maintenance release starts afresh" "0 $done_green" "$(erp maintenance erp:v2 snap-2) $(state)"
+fail_it > /dev/null
+check "R12 a corrected release completes it" "0 $done_green 1" "$(erp maintenance erp:v3 snap-1) $(state) $(grep -c 'migrate up' "$WORK/calls")"
+fail_it > /dev/null; cp "$WORK/db-migration" "$WORK/migrated-first"; MIGRATE_EXIT=1 erp maintenance erp:v3 snap-1 > /dev/null
+check "R12 failed twice: the database of the first attempt is refused as well" "1 1" \
+    "$(mv "$WORK/migrated-first" "$WORK/db-migration"; erp reopen) $(said 'Restore it first')"
+fail_it > /dev/null; check "R12 a correction that does not start: still closed" "1 1 closed" "$(FAIL_ON='up -d --wait .*SLOT=green' erp maintenance erp:v3 snap-1) $(said 'STAYS CLOSED') $(closed blue)"
+reset blue
+check "R12 the new release does not work after the migration: still closed" "1 1 blue blue:w green:w phase:opening previous:none broken-rules:0 closed" \
+    "$(BROKEN_AFTER=green erp maintenance erp:v2 snap-1) $(said 'STAYS CLOSED') $(state) $(closed blue)"
+check "R12 and a repair opens it when it does" "0 $done_green" "$(erp reconcile) $(state)"
+reset blue; BROKEN_AFTER=green erp maintenance erp:v2 snap-1 > /dev/null; KILL_AT='up -d --wait' erp maintenance erp:v3 snap-1 > /dev/null
+check "R12 a correction killed before its migration is not opened by a repair" "1 blue blue:w green:- phase:migrating previous:none broken-rules:0 closed" "$(erp reconcile) $(state) $(closed blue)"
+reset blue
+check "R12 a migration that outlasts the wait: closed, and nothing beside it" "1 1 $shut" "$(STILL_MIGRATING=1 erp maintenance erp:v2 snap-1) $(said 'was not stopped') $(state) $(closed blue)"
+check "R12 no second attempt and no reopening while it runs" "1 1 0" "$(erp maintenance erp:v3 snap-1) $(erp reopen) $(grep -cE '^(compose|stop|start)' "$WORK/calls")"
+printf stopped > "$WORK/containers/erp-green-migrate-1"
+check "R12 a repair completes the release once it has ended" "0 $done_green" "$(erp reconcile) $(state)"
+reset blue; check "R12 reopen without a maintenance release" "1 1 $untouched" "$(erp reopen) $(said 'not closed by an unfinished') $(state)"
+echo
+fi
+
+if [ "$PART" = R13 ]; then
+echo "R13: a maintenance release killed part-way, then reconcile"
+killed() { # $1 = the call to die at, $2 = the state after reconcile
+    reset blue; KILL_AT="$1" erp maintenance erp:v2 snap-1 > /dev/null
+    check "R13 killed at '$1': the script died there" KILLED "$(tail -1 "$WORK/calls")"
+    check "R13 killed at '$1': after reconcile" "$2" "$(erp reconcile) $(state) $(closed blue)"
+}
+killed 'stop erp-blue-scheduler' "0 $untouched open"
+killed 'close-site' "0 $untouched open"
+killed 'nginx -t' "0 $untouched open"
+killed 'save-cache' "0 $untouched open"
+killed 'record-migration' "1 $shut"
+check "R13 killed before the migration: reopen needs no restore" "0 $untouched open" "$(erp reopen) $(state) $(closed blue)"
+killed 'wait erp-green-migrate' "0 $done_green closed"
+killed 'record-schema' "0 $done_green closed"
+killed 'clear-cache' "0 $done_green closed"
+killed 'run --rm -T configure' "0 $done_green closed"
+check "R13 and the release settings are applied by reconcile" 1 "$(grep -c '^compose green .*configure' "$WORK/calls")"
+killed 'profile background up' "0 $done_green closed"
+killed 'stop erp-blue-web' "0 $done_green closed"
+reset blue; KILL_AT='wait erp-green-migrate' erp maintenance erp:v2 snap-1 > /dev/null
+check "R13 a release started after that completes the earlier one, and says so" "1 1 $done_green" "$(erp release erp:v3) $(said 'has been completed instead') $(state)"
+fail_it > /dev/null; restore; KILL_AT='open-site' erp reopen > /dev/null
+check "R13 reopening killed part-way is finished by a repair" "0 $untouched open" "$(erp reconcile) $(state) $(closed blue)"
 echo
 fi
 

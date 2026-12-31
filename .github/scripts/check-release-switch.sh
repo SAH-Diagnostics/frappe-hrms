@@ -63,7 +63,7 @@ check() { # description, expected, actual
 }
 
 erp() {
-    sudo env PUBLIC_DOMAIN="$SITE" SLOT_FILES="$PWD" ENV_FILE="$env_file" START_TIMEOUT=150 VERIFY_TIMEOUT=45 POLL=2 \
+    sudo env PUBLIC_DOMAIN="$SITE" SLOT_FILES="$PWD" ENV_FILE="$env_file" START_TIMEOUT=150 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-45}" POLL=2 \
         JOB_TIMEOUT="${JOB_TIMEOUT:-600}" bash "$SCRIPTS/remote/erp-slots.sh" "$@"
 }
 # The way a deploy runs it: as a systemd unit, followed by polling.
@@ -142,7 +142,7 @@ background_twice() { # a service that runs in both slots at the same moment
     sleep 1
 }
 
-step "Images: two compatible releases, one that needs a migration, two that are broken"
+step "Images: two compatible releases, three that need a migration, two that are broken"
 variant() { # $1 = tag, $2 = what is different, as a shell command
     docker build --quiet --tag "erp-check:$1" - > /dev/null <<DOCKERFILE
 FROM $IMAGE
@@ -181,7 +181,14 @@ DOCKERFILE
 }
 variant one "echo one > /home/frappe/release/name"
 variant two "echo two > /home/frappe/release/name"
-variant migrates "echo 'file sah_crm/patches.txt changed' >> /home/frappe/release-fingerprint.txt"
+migrating() { # $1 = tag, $2 = the field it adds to ToDo, $3 = year of that change, $4 = body of its patch
+    variant "$1" "echo 'file $1' >> /home/frappe/release-fingerprint.txt && cd /home/frappe/frappe-bench/apps/frappe/frappe \
+        && printf 'def execute():\\n\\t$4\\n' > slot_check_$2.py && chmod 644 slot_check_$2.py && printf '\\nfrappe.slot_check_$2\\n' >> patches.txt \
+        && python3 -c \"import json; p = 'desk/doctype/todo/todo.json'; d = json.load(open(p)); d['fields'].append({'fieldname': '$2', 'fieldtype': 'Data', 'label': '$2'}); d['field_order'].append('$2'); d['modified'] = '$3-01-01 00:00:00.000000'; json.dump(d, open(p, 'w'))\""
+}
+migrating migrates check_one 2030 pass
+migrating migrates-badly check_bad 2031 "raise Exception"
+migrating migrates-more check_two 2032 pass
 variant no-web "sed -i -E 's/^( +web\\)).*/\\1 exit 1 ;;/' /home/frappe/release/slot.sh && grep -qE '^ +web\\) exit 1 ;;' /home/frappe/release/slot.sh"
 variant no-worker "sed -i -E 's/^( +worker\\)).*/\\1 exit 1 ;;/' /home/frappe/release/slot.sh && grep -qE '^ +worker\\) exit 1 ;;' /home/frappe/release/slot.sh"
 
@@ -335,6 +342,21 @@ check "the unit is set to run at boot" enabled "$(systemctl is-enabled erp-slots
 check "blue is live" "live: blue   phase: idle   previous: green" "$(status)"
 check "the job from before the first kill finished, once" "1 1" "$(job_rows killed-before)"
 
+has_column() { sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$database' AND table_name = 'tabToDo' AND column_name = '$1'"; }
+
+step "A release with a reviewed migration, with the old release still answering"
+reviewed_pair="$(erp preflight erp-check:migrates 2>&1 | sed -nE 's/.*\(from ([0-9a-f]{16}) to ([0-9a-f]{16})\).*/"from": "\1", "to": "\2"/p')"
+[ -n "$reviewed_pair" ] || die "the refusal does not name the pair to review"
+echo "{\"reviewed\": [{$reviewed_pair, \"both_versions_work\": \"adds one field\"}]}" > release-compat.json
+long_job erp-blue-web-1 migration 30
+erp release erp-check:migrates
+check "green is live" "live: green   phase: idle   previous: blue" "$(status)"
+check "the database is migrated" 1 "$(has_column check_one)"
+check "the running job finished, once" "1 1" "$(job_rows migration)"
+sleep 10
+erp rollback
+check "the old release is live on the migrated database" "live: blue   phase: idle   previous: none 1" "$(status) $(has_column check_one)"
+
 step "The checks a deploy makes on the live slot"
 # The writes fill the short queue, which a worker empties before it takes a scheduled job. On a slow
 # runner that never ends, and the scheduler looks stopped.
@@ -360,4 +382,26 @@ for kind in write start end; do
     sql "SELECT SUBSTRING_INDEX(description, ' ', -1) FROM tabToDo WHERE description REGEXP '^$kind [0-9]+\$'" | sort > "$work/stored"
     check "every $kind is stored exactly once" "" "$(diff "$work/expected" "$work/stored" | head -5)"
 done
-step "Switch, rollback and recovery verified"
+public() { http -o /dev/null -w '%{http_code}' "https://$SITE/login"; }
+
+step "A maintenance release whose migration fails, and the database restored"
+export VERIFY_TIMEOUT=120
+docker exec -e MYSQL_PWD="$password" erp-check-db mysqldump -h 127.0.0.1 -u root --single-transaction "$database" > "$work/snapshot.sql"
+refused "the site stays closed" "THE SITE STAYS CLOSED" maintenance erp-check:migrates-badly snapshot-1
+check "nobody gets in" 503 "$(public)"
+check "the database is left half migrated" 1 "$(has_column check_bad)"
+refused "a repair does not open it" "THE SITE STAYS CLOSED" reconcile
+refused "it is not opened on that database" "Restore it first" reopen
+docker exec -e MYSQL_PWD="$password" erp-check-db mysql -h 127.0.0.1 -u root \
+    -e "DROP DATABASE \`$database\`; CREATE DATABASE \`$database\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+docker exec -i -e MYSQL_PWD="$password" erp-check-db mysql -h 127.0.0.1 -u root "$database" < "$work/snapshot.sql"
+erp reopen
+check "the old release is open on the restored database" "live: blue   phase: idle   previous: none 200 0" "$(status) $(public) $(has_column check_bad)"
+long_job erp-blue-web-1 after-restore 1
+
+step "A maintenance release"
+erp maintenance erp-check:migrates-more snapshot-2
+check "green is live on the migrated database" "live: green   phase: idle   previous: none 200 1" "$(status) $(public) $(has_column check_two)"
+long_job erp-green-web-1 after-maintenance 1
+refused "there is no rollback" "there is no previous release" rollback
+step "Switch, rollback, migration and recovery verified"

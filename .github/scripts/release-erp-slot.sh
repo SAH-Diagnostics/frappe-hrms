@@ -4,16 +4,16 @@ set -euo pipefail
 # release-erp-slot.sh
 # Purpose: Run one release, rollback or repair of the ERP slots on the server, and follow it (VC-891)
 # Arguments:
-#   $1 - release | rollback | reconcile | retire-legacy (see remote/erp-slots.sh)
-#   $2 - image name and tag, already on the server; used by `release` only
+#   $1 - release | maintenance | reopen | rollback | reconcile | retire-legacy (see remote/erp-slots.sh)
+#   $2 - image name and tag, already on the server; used by `release` and `maintenance` only
 #   $3 - REPO_URL
-#   $4 - ENV_FILE_SOURCE (the uploaded env file on the server; used by `release` only)
+#   $4 - ENV_FILE_SOURCE (the uploaded env file on the server; used with an image only)
 #   $5 - lightsail_user
 #   $6 - lightsail_host
 #   $7 - lightsail_port
 #   $8 - BRANCH_NAME
 #   $9 - ssh_key_path (default: ~/.ssh/lightsail_key)
-# Environment: PUBLIC_DOMAIN (required), ALLOW_DIRTY, HEALTHCHECK_TIMEOUT
+# Environment: PUBLIC_DOMAIN (required), SNAPSHOT_ID (required by `maintenance`), ALLOW_DIRTY, HEALTHCHECK_TIMEOUT
 #
 # The work runs on the server as a systemd unit. Losing this script does not stop it.
 
@@ -41,14 +41,18 @@ SSH_OPTS=(-i "${9:-$HOME/.ssh/lightsail_key}" -p "$7" -o StrictHostKeyChecking=a
 SSH_TARGET="$5@$6"
 
 case "$COMMAND" in
-    release)
-        run=(release "$IMAGE")
+    release | maintenance)
+        run=("$COMMAND" "$IMAGE")
+        if [ "$COMMAND" = maintenance ]; then
+            [[ "${SNAPSHOT_ID:-}" =~ ^[A-Za-z][A-Za-z0-9:-]{0,254}$ ]] || { echo "FATAL: SNAPSHOT_ID is not the id of a database snapshot" >&2; exit 1; }
+            run+=("$SNAPSHOT_ID")
+        fi
         ssh "${SSH_OPTS[@]}" "$SSH_TARGET" bash -s -- "$ENV_FILE_SOURCE" < "$SCRIPT_DIR/remote/check-boot-log.sh"
         ssh "${SSH_OPTS[@]}" "$SSH_TARGET" bash -s -- "$DEPLOY_DIR" "$REPO_URL" "$BRANCH_NAME" "${ALLOW_DIRTY:-false}" \
             < "$SCRIPT_DIR/remote/sync-repo.sh"
         ssh "${SSH_OPTS[@]}" "$SSH_TARGET" "mv -f '$ENV_FILE_SOURCE' '$DEPLOY_DIR/.env' && chmod 600 '$DEPLOY_DIR/.env'"
         ;;
-    rollback | reconcile | retire-legacy) run=("$COMMAND") ;;
+    reopen | rollback | reconcile | retire-legacy) run=("$COMMAND") ;;
     *) echo "FATAL: unknown command '$COMMAND'" >&2; exit 1 ;;
 esac
 

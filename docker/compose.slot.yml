@@ -5,7 +5,7 @@
 #
 # That starts the cache and the web server only. Everything that consumes jobs, schedules them or
 # writes to S3 is in the `background` profile, so a slot started without it has no such process.
-# The site already exists: a slot never creates, migrates or restores one (docker/slot.sh).
+# The site already exists: a slot never creates or restores one (docker/slot.sh).
 name: erp-${SLOT:?SLOT must be blue or green}
 
 x-erp: &erp
@@ -129,6 +129,16 @@ services:
       FRAPPE_MS_CLIENT_SECRET: ${FRAPPE_MS_CLIENT_SECRET:-}
       FRAPPE_MS_ALLOWED_DOMAINS: ${FRAPPE_MS_ALLOWED_DOMAINS:-}
       FRAPPE_MS_REQUIRE_MFA: ${FRAPPE_MS_REQUIRE_MFA:-1}
+
+  # Started by a release that changes the database, and never by hand. It is kept after it ends: its
+  # exit status tells a later repair whether the migration completed.
+  migrate:
+    <<: *erp
+    profiles: ["migrate"]
+    restart: "no"
+    command: ["bash", "/home/frappe/release/slot.sh", "migrate"]
+    environment:
+      <<: *environment
 
 volumes:
   # Created by docker-compose.yml's project. External: no command on a slot can create or remove it.

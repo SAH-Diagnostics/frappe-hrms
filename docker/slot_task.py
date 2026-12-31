@@ -95,6 +95,53 @@ def resume_scheduler(frappe):
 	return "resumed"
 
 
+def close_site(frappe):
+	"""Answer every request with 503. Without the second setting Frappe goes on answering reads."""
+	from frappe.installer import update_site_config
+
+	update_site_config("allow_reads_during_maintenance", 0, site_config_path="common_site_config.json")
+	update_site_config("maintenance_mode", 1, site_config_path="common_site_config.json")
+	return "closed"
+
+
+def open_site(frappe):
+	from frappe.installer import update_site_config
+
+	update_site_config("maintenance_mode", "None", site_config_path="common_site_config.json")
+	update_site_config("allow_reads_during_maintenance", "None", site_config_path="common_site_config.json")
+	return "opened"
+
+
+def read_global(frappe, key):
+	"""From the table: frappe.db.get_global answers from this slot's cache, which the other slot does not clear."""
+	return frappe.db.get_value("DefaultValue", {"parent": "__global", "defkey": key}, "defvalue") or "none"
+
+
+def write_global(frappe, key, value):
+	frappe.db.set_global(key, value)
+	frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit
+	return "recorded"
+
+
+# Both are kept in the database, so restoring a snapshot restores them too.
+def schema(frappe):
+	"""The release whose migration this database last completed."""
+	return read_global(frappe, "erp_release_schema")
+
+
+def record_schema(frappe, value):
+	return write_global(frappe, "erp_release_schema", value)
+
+
+def last_migration(frappe):
+	"""The migration last started here, whether or not it completed."""
+	return read_global(frappe, "erp_release_migration")
+
+
+def record_migration(frappe, value):
+	return write_global(frappe, "erp_release_migration", value)
+
+
 TASKS = {
 	"pause-scheduler": pause_scheduler,
 	"resume-scheduler": resume_scheduler,
@@ -105,6 +152,12 @@ TASKS = {
 	"files": files,
 	"save-cache": save_cache,
 	"clear-cache": clear_cache,
+	"close-site": close_site,
+	"open-site": open_site,
+	"schema": schema,
+	"record-schema": record_schema,
+	"last-migration": last_migration,
+	"record-migration": record_migration,
 }
 
 

@@ -141,12 +141,20 @@ reset
 check "S3 a run that outlasts the job is left alone" "1 1" "$(FOLLOW_SECONDS=0 release release) $(said 'goes on, on the server')"
 
 echo "S4: rollback, repair and retiring the old container"
-for command in rollback reconcile; do
+for command in rollback reconcile reopen; do
     reset
     check "S4 $command: no new release files or settings, and the site is verified" "0 install systemctl systemctl systemd-run erp-slots verify-site" "$(release "$command") $(steps)"
     check "S4 $command: the switch script gets no image" 1 "$(grep -cx "erp-slots $command domain=erp.example.com" "$WORK/calls")"
 done
 reset; check "S4 retire-legacy" "0 install systemctl systemctl systemd-run erp-slots" "$(release retire-legacy) $(steps)"
+
+echo "S4b: a maintenance release"
+reset; check "S4b it takes the steps of a release, with the snapshot" "0 check-boot-log sync-repo install systemctl systemctl systemd-run erp-slots verify-site 1" \
+    "$(SNAPSHOT_ID=snap-1 release maintenance) $(steps) $(grep -cx 'erp-slots maintenance sah-erp:new snap-1 domain=erp.example.com' "$WORK/calls")"
+for bad in '' 'x y' 'x;reboot' '1'; do
+    reset; check "S4b '$bad' is not a snapshot: nothing is sent" "1 0" "$(SNAPSHOT_ID="$bad" release maintenance) $(grep -c . "$WORK/calls")"
+done
+reset; check "S4b a snapshot id does not reach a normal release" "0 1" "$(SNAPSHOT_ID=snap-1 release release) $(grep -cx 'erp-slots release sah-erp:new domain=erp.example.com' "$WORK/calls")"
 
 echo "S5: sending the image"
 send() { run send-release-image.sh sah-erp:new u host.invalid 22 "$WORK/key"; }
@@ -185,7 +193,7 @@ choose() { # $1 = workflow, $2 = release_mode, $3 = strategy
     awk '/^      - name: Choose the release path/ { b = 1; next } b && /^      - |^$/ { exit } b && r { sub(/^          /, ""); print } b && /^        run: \|/ { r = 1 }' \
         "$REPO_ROOT/.github/workflows/$1" > "$WORK/choose"
     : > "$WORK/chosen"
-    RELEASE_MODE="$2" DEPLOY_STRATEGY="$3" GITHUB_OUTPUT="$WORK/chosen" bash -e "$WORK/choose" > /dev/null 2>&1 || rc=$?
+    SNAPSHOT_ID="${SNAPSHOT_ID:-}" RELEASE_MODE="$2" DEPLOY_STRATEGY="$3" GITHUB_OUTPUT="$WORK/chosen" bash -e "$WORK/choose" > /dev/null 2>&1 || rc=$?
     echo "$rc $(cat "$WORK/chosen")"
 }
 condition() { # $1 = workflow, $2 = step
@@ -195,12 +203,14 @@ for wf in deploy-staging.yml deploy-prod.yml; do
     check "S7 $wf: releases in place until it is switched on" "      DEPLOY_STRATEGY: inplace" "$(grep -E '^ +DEPLOY_STRATEGY:' "$REPO_ROOT/.github/workflows/$wf")"
     check "S7 $wf: a normal release follows DEPLOY_STRATEGY" "0 path=in-place 0 path=release" "$(choose $wf normal inplace) $(choose $wf normal bluegreen)"
     check "S7 $wf: an unknown strategy or mode stops" "1  1 " "$(choose $wf normal blue) $(choose $wf reboot bluegreen)"
-    for mode in rollback reconcile retire-legacy in-place; do
+    check "S7 $wf: maintenance needs a snapshot, whatever the strategy" "1  0 path=maintenance 0 path=maintenance" \
+        "$(choose $wf maintenance bluegreen) $(SNAPSHOT_ID=snap-1 choose $wf maintenance inplace) $(SNAPSHOT_ID=snap-1 choose $wf maintenance bluegreen)"
+    for mode in reopen rollback reconcile retire-legacy in-place; do
         check "S7 $wf: $mode, whatever the strategy" "0 path=$mode 0 path=$mode" "$(choose $wf $mode inplace) $(choose $wf $mode bluegreen)"
     done
     is="steps.path.outputs.path =="
-    check "S7 $wf: the image is built and sent for a slot release only" "$is 'release' $is 'release'" "$(condition $wf 'Build the release image') $(condition $wf 'Send the release image')"
-    check "S7 $wf: settings are uploaded only for a run that installs them" "$is 'release' || $is 'in-place'" "$(condition $wf 'Transfer environment file')"
+    check "S7 $wf: the image is built and sent for a slot release only" "$is 'release' || $is 'maintenance' $is 'release' || $is 'maintenance'" "$(condition $wf 'Build the release image') $(condition $wf 'Send the release image')"
+    check "S7 $wf: settings are uploaded only for a run that installs them" "$is 'release' || $is 'maintenance' || $is 'in-place'" "$(condition $wf 'Transfer environment file')"
     check "S7 $wf: exactly one of the two deploy steps runs" "$is 'in-place' steps.path.outputs.path != 'in-place'" \
         "$(condition $wf 'Deploy application') $(condition $wf 'Release, roll back or repair the slots')"
     check "S7 $wf: the image is built before any credential is fetched" yes \
@@ -208,6 +218,8 @@ for wf in deploy-staging.yml deploy-prod.yml; do
 done
 check "S7 staging and production install their own branch of sah_crm" "staging main" \
     "$(for wf in deploy-staging.yml deploy-prod.yml; do sed -nE 's/.*build-release-image\.sh "\$ERP_IMAGE" ([a-z]+)$/\1/p' "$REPO_ROOT/.github/workflows/$wf"; done | xargs)"
+check "S7 production refuses a reviewed migration without a staging rehearsal, before it builds; staging makes it" "1 0" \
+    "$(for wf in deploy-prod.yml deploy-staging.yml; do grep -A 8 'name: Build the release image' "$REPO_ROOT/.github/workflows/$wf" | grep -B 1 'build-release-image.sh' | grep -c 'release_compat.py docker/release-compat.json --all-rehearsed'; done | xargs)"
 check "S7 dev has no slots" 0 "$(grep -cE 'erp-slot|DEPLOY_STRATEGY' "$REPO_ROOT/.github/workflows/deploy-dev.yml")"
 
 echo "-----------------------------------------"
