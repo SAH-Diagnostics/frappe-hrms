@@ -67,6 +67,10 @@ SSH_TARGET="$LIGHTSAIL_USER@$LIGHTSAIL_HOST"
 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" bash -s -- "$ENV_FILE_SOURCE" \
     < "$SCRIPT_DIR/remote/check-boot-log.sh"
 
+# An in-place deploy beside a live slot would run two sets of background jobs (VC-891).
+ssh "${SSH_OPTS[@]}" "$SSH_TARGET" bash -s -- "$ENV_FILE_SOURCE" \
+    < "$SCRIPT_DIR/remote/refuse-live-slot.sh"
+
 # Step 1 - bring the checkout to origin/$BRANCH_NAME. Piped in as a real file rather than
 # a heredoc so its $VARs belong to the remote shell and so it can be unit-tested locally.
 ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \

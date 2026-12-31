@@ -12,6 +12,8 @@ on:
       - '.github/scripts/check-release-slots.sh'
       - '.github/scripts/check-release-switch.sh'
       - '.github/scripts/remote/erp-slots.sh'
+      - '.github/scripts/remote/run-erp-slots.sh'
+      - '.github/scripts/remote/verify-site.sh'
       - '.github/scripts/render-nginx-conf.sh'
       - '.github/workflows/erp-release-image.yml'
   workflow_dispatch:

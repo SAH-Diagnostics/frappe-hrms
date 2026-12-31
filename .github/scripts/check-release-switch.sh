@@ -62,6 +62,21 @@ erp() {
     sudo env PUBLIC_DOMAIN="$SITE" SLOT_FILES="$PWD" ENV_FILE="$env_file" START_TIMEOUT=150 VERIFY_TIMEOUT=45 POLL=2 \
         JOB_TIMEOUT="${JOB_TIMEOUT:-600}" bash "$SCRIPTS/remote/erp-slots.sh" "$@"
 }
+# The way a deploy runs it: as a systemd unit, followed by polling.
+unit() {
+    sudo install -m 700 "$SCRIPTS/remote/erp-slots.sh" /usr/local/sbin/erp-slots
+    bash -s -- start "$SITE" "$@" < "$SCRIPTS/remote/run-erp-slots.sh"
+    local line=1 output result
+    for _ in $(seq 200); do
+        output="$(bash -s -- poll "$line" < "$SCRIPTS/remote/run-erp-slots.sh")"
+        result="$(tail -n 1 <<< "$output")"
+        output="$(sed '$d' <<< "$output")"
+        [ -z "$output" ] || { echo "$output"; line=$((line + $(wc -l <<< "$output"))); }
+        [ "$result" = "@status running" ] || break
+        sleep 3
+    done
+    [ "$result" = "@status 0" ] || die "the unit ended with '$result'"
+}
 status() { erp status | sed -n 1p; }
 refused() { # description, text the refusal must contain, then the erp-slots.sh command
     local what="$1" text="$2" out
@@ -216,6 +231,7 @@ printf 'upstream erp_active {\n    server 127.0.0.1:8000;\n}\n' | sudo tee "$UPS
 sudo chmod 644 "$UPSTREAM"
 sudo nginx -t
 sudo systemctl restart nginx
+echo "127.0.0.1 $SITE" | sudo tee -a /etc/hosts > /dev/null
 check "the old container serves the site" "live: legacy   phase: idle   previous: none" "$(status)"
 
 http -o /dev/null -c "$work/jar" --data-urlencode usr=Administrator --data-urlencode "pwd=$password" "https://$SITE/api/method/login"
@@ -256,8 +272,11 @@ long_job docker-frappe-1 after-move-back 1
 check "its scheduler is on again" 0 "$(docker exec docker-frappe-1 grep -c pause_scheduler "$SITES/common_site_config.json" || true)"
 
 step "First move again, then the old container is retired"
-erp release erp-check:two
-erp retire-legacy
+sudo install -d /opt/app
+sudo cp -R "$PWD" /opt/app/
+sudo install -m 600 "$env_file" /opt/app/.env
+unit release erp-check:two
+unit retire-legacy
 check "green is live and the old container is stopped" "live: green   phase: idle   previous: none false" \
     "$(status) $(docker inspect -f '{{.State.Running}}' docker-frappe-1)"
 
@@ -303,12 +322,16 @@ refused "nothing else runs before the repair" "run reconcile first" rollback
 erp reconcile
 check "green is live" "live: green   phase: idle   previous: none" "$(status)"
 
-step "A cutover killed after the switch"
+step "A cutover killed after the switch, repaired by the unit that runs at boot"
 erp start erp-check:one
 killed_cutover "grep -q 127.0.0.1:8000 $UPSTREAM"
-erp reconcile
+sudo systemctl start erp-slots-reconcile.service
+check "the unit is set to run at boot" enabled "$(systemctl is-enabled erp-slots-reconcile.service)"
 check "blue is live" "live: blue   phase: idle   previous: green" "$(status)"
 check "the job from before the first kill finished, once" "1 1" "$(job_rows killed-before)"
+
+step "The checks a deploy makes on the live slot"
+bash -s -- /opt/app docker/docker-compose.yml "https://$SITE" 300 15 slots < "$SCRIPTS/remote/verify-site.sh"
 
 step "What the requests saw"
 touch "$work/stop"

@@ -77,3 +77,6 @@ jobs:
 
       - name: Blue-green switch, rollback and recovery (remote/erp-slots.sh)
         run: bash .github/scripts/__tests__/erp-slots.test.sh
+
+      - name: Slot releases from the deploy workflows (release-erp-slot.sh, send-release-image.sh)
+        run: bash .github/scripts/__tests__/slot-release.test.sh

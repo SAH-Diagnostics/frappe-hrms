@@ -873,13 +873,15 @@ cat > "$T19_CALLS.stdin.$n"
 [ -z "${T19_SSH_FAILS:-}" ] || exit 1
 STUB
 cp "$t19_run/bin/ssh" "$t19_run/bin/scp"
+printf '#!/usr/bin/env bash\necho 1000000\n' > "$t19_run/bin/docker"
+printf '#!/usr/bin/env bash\ncat\n' > "$t19_run/bin/zstd"
 chmod +x "$t19_run"/bin/*
 run_script() { # $1 = script, rest = its arguments up to the user; prints the exit status
     local script="$1" rc=0
     shift
     rm -f "$t19_run"/calls*
     : > "$t19_run/calls"
-    PATH="$t19_run/bin:$PATH" T19_CALLS="$t19_run/calls" \
+    PATH="$t19_run/bin:$PATH" T19_CALLS="$t19_run/calls" PUBLIC_DOMAIN=erp.invalid POLL_INTERVAL=0 MAX_MISSES=2 \
         bash "$t19_run/scripts/$script" "$@" > /dev/null 2>&1 < /dev/null || rc=$?
     echo "$rc"
 }
@@ -890,9 +892,11 @@ for name in $ssh_scripts; do
         setup-certbot.sh)         set -- erp.invalid ops@erp.invalid ;;
         setup-backup-cron.sh)     set -- erp.invalid bucket 1 ;;
         deploy-docker-app.sh)     set -- https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml ;;
+        release-erp-slot.sh)      set -- release sah-erp:x https://erp.invalid/r.git /home/u/.env ;;
+        send-release-image.sh)    set -- sah-erp:x ;;
         *)                        set -- ;;
     esac
-    if [ "$name" = deploy-docker-app.sh ]; then
+    if [ "$name" = deploy-docker-app.sh ] || [ "$name" = release-erp-slot.sh ]; then
         set -- "$@" u host.invalid 22 staging "$t19_run/key"
     else
         set -- "$@" u host.invalid 22 "$t19_run/key"
@@ -905,9 +909,11 @@ done
 deploy_args="https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml u host.invalid 22 staging $t19_run/key"
 # shellcheck disable=SC2086
 run_script deploy-docker-app.sh $deploy_args > /dev/null
-check "T19 deploy-docker-app.sh: opens four SSH sessions (non-vacuous)" 4 "$(grep -c '^ssh ' "$t19_run/calls")"
+check "T19 deploy-docker-app.sh: opens five SSH sessions (non-vacuous)" 5 "$(grep -c '^ssh ' "$t19_run/calls")"
 check "T19 deploy-docker-app.sh: the first session is the boot log check, with the new env file" "yes yes" \
     "$(cmp -s "$t19_run/calls.stdin.1" "$REPO_ROOT/.github/scripts/remote/check-boot-log.sh" && echo yes || echo no) $(head -1 "$t19_run/calls" | grep -qE 'bash -s -- /home/u/\.env$' && echo yes || echo no)"
+check "T19 deploy-docker-app.sh: the second refuses a server whose site runs in a slot" yes \
+    "$(cmp -s "$t19_run/calls.stdin.2" "$REPO_ROOT/.github/scripts/remote/refuse-live-slot.sh" && echo yes || echo no)"
 # shellcheck disable=SC2086
 rc="$(T19_SSH_FAILS=1 run_script deploy-docker-app.sh $deploy_args)"
 check "T19 deploy-docker-app.sh: a failed boot log check ends the deploy before anything else runs" "yes 1" \

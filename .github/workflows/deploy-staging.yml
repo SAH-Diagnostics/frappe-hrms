@@ -6,6 +6,16 @@ on:
       - staging
   workflow_dispatch:
     inputs:
+      release_mode:
+        description: "normal releases as DEPLOY_STRATEGY says; the others act on the blue and green slots, except in-place"
+        type: choice
+        options:
+          - normal
+          - rollback
+          - reconcile
+          - retire-legacy
+          - in-place
+        default: normal
       allow_dirty:
         description: "Discard on-box edits that differ from the target commit (review the diff from the failed run first)"
         type: boolean
@@ -30,12 +40,42 @@ jobs:
     # deployment branch policy and required reviewers apply once they are configured.
     environment: staging
 
+    env:
+      # inplace: rebuild the ERP on the server, which takes the site down for minutes.
+      # bluegreen: release into the slot that is not live, then switch (VC-891). It needs the
+      # upstream file that the nginx workflow creates.
+      DEPLOY_STRATEGY: inplace
+      # One name per run: sah_crm follows a branch, so the same commit can build another image.
+      ERP_IMAGE: sah-erp:${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Make scripts executable
         run: chmod +x .github/scripts/*.sh
+
+      - name: Choose the release path
+        id: path
+        env:
+          RELEASE_MODE: ${{ inputs.release_mode || 'normal' }}
+        run: |
+          case "$RELEASE_MODE:$DEPLOY_STRATEGY" in
+            normal:bluegreen) path=release ;;
+            normal:inplace | in-place:*) path=in-place ;;
+            rollback:* | reconcile:* | retire-legacy:*) path="$RELEASE_MODE" ;;
+            *) echo "FATAL: release_mode '$RELEASE_MODE' with DEPLOY_STRATEGY '$DEPLOY_STRATEGY' is not a release path" >&2; exit 1 ;;
+          esac
+          echo "Release path: $path"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      # Before any credential is fetched and before the server is reachable: it needs neither.
+      - name: Build the release image
+        if: steps.path.outputs.path == 'release'
+        timeout-minutes: 20
+        run: |
+          .github/scripts/build-release-image.sh "$ERP_IMAGE" staging
+          .github/scripts/check-release-image.sh "$ERP_IMAGE"
 
       - name: Setup AWS CLI
         run: |
@@ -110,6 +150,7 @@ jobs:
             "${lightsail_port:-22}"
 
       - name: Transfer environment file
+        if: steps.path.outputs.path == 'release' || steps.path.outputs.path == 'in-place'
         timeout-minutes: 5
         run: |
           source ${{ github.workspace }}/secrets.env
@@ -120,8 +161,41 @@ jobs:
             "$lightsail_host" \
             "${lightsail_port:-22}"
 
+      - name: Send the release image
+        if: steps.path.outputs.path == 'release'
+        timeout-minutes: 20
+        run: |
+          source ${{ github.workspace }}/secrets.env
+          .github/scripts/send-release-image.sh \
+            "$ERP_IMAGE" \
+            "$lightsail_user" \
+            "$lightsail_host" \
+            "${lightsail_port:-22}"
+
+      - name: Release, roll back or repair the slots
+        if: steps.path.outputs.path != 'in-place'
+        # The work goes on, on the server, when this limit ends the step.
+        timeout-minutes: 55
+        env:
+          SLOT_COMMAND: ${{ steps.path.outputs.path }}
+        run: |
+          source ${{ github.workspace }}/secrets.env
+          export PUBLIC_DOMAIN="$CERTBOT_DOMAIN"
+          # Only ever true on a manual re-run where someone reviewed the full diff on the box.
+          export ALLOW_DIRTY="${{ inputs.allow_dirty || false }}"
+          .github/scripts/release-erp-slot.sh \
+            "$SLOT_COMMAND" \
+            "$ERP_IMAGE" \
+            "${{ github.server_url }}/${{ github.repository }}.git" \
+            "/home/$lightsail_user/.env" \
+            "$lightsail_user" \
+            "$lightsail_host" \
+            "${lightsail_port:-22}" \
+            "staging"
+
       - name: Deploy application
         id: deploy
+        if: steps.path.outputs.path == 'in-place'
         # A backstop for anything verify-site.sh and the SSH keepalives do not catch. The worst
         # healthy run is about 35 minutes (rebuild, 15 min for the site to answer, 10 for the
         # scheduler); the production deploy of 16 Dec 2026 instead hung for two hours.
@@ -154,7 +228,7 @@ jobs:
           source ${{ github.workspace }}/secrets.env
           timeout 45 ssh -i ~/.ssh/lightsail_key -p "${lightsail_port:-22}" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
             "$lightsail_user@$lightsail_host" \
-            "cd /opt/app && sudo docker compose ps" > container_status.txt || true
+            "sudo /usr/local/sbin/erp-slots status 2>/dev/null; cd /opt/app && sudo docker compose ps" > container_status.txt || true
 
       - name: Create deployment summary
         if: always()

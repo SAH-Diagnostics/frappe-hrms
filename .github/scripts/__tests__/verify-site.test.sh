@@ -91,6 +91,10 @@ case " $* " in
         echo cid123
         exit 0
         ;;
+    *" inspect "*.State.Running*)
+        echo "${OLD_CONTAINER_RUNS:-true}"
+        exit 0
+        ;;
     *" inspect "*)
         echo "${STARTED_AT-2026-11-24T10:00:00.123456789Z}"
         exit 0
@@ -156,7 +160,7 @@ run_verify() {
     mkdir -p "$3/deploy"
     PATH="$2:$PATH" FAILURE_LOG_DIR="$3/var-log/erp-deploy" \
         SCHEDULER_TIMEOUT="${SCHEDULER_TIMEOUT:-0}" SCHEDULER_INTERVAL="${SCHEDULER_INTERVAL:-0}" \
-        bash "$1" "$3/deploy" docker-compose.yml http://localhost:8000 2 1 \
+        bash "$1" "$3/deploy" docker-compose.yml http://localhost:8000 2 1 ${MODE:-} \
         > "$3/stdout" 2> "$3/stderr"
     echo $? > "$3/status"
 }
@@ -258,7 +262,9 @@ echo
 echo "T7: the check runs inside the frappe container with the deploy's env file"
 check "COMPOSE carries the deploy env file" 1 \
     "$(grep -cxF 'COMPOSE=(sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE")' "$SCRIPT_UNDER_TEST")"
-if grep -qF '"${COMPOSE[@]}" exec -T frappe python3 -' "$SCRIPT_UNDER_TEST"; then
+S7="$WORK/s7"; make_stubs "$S7/bin" 200
+DOCKER_LOG="$S7/calls" run_verify "$SCRIPT_UNDER_TEST" "$S7/bin" "$S7"
+if grep -qE '^compose --env-file [^ ]+/\.env -f docker-compose\.yml exec -T frappe python3 -$' "$S7/calls"; then
     pass "check execs python3 in the frappe service through COMPOSE"
 else
     fail "check does not exec in the frappe service with the deploy env file"
@@ -350,7 +356,7 @@ check "state off: warns that files are deliberately not backed up" 1 \
 echo
 
 echo "T10: the in-container check reads the cron file and /proc correctly"
-SNIPPET="$(sed -n "/exec -T frappe bash -s 2>\/dev\/null <<'SH'\$/,/^SH\$/p" "$SCRIPT_UNDER_TEST" | sed '1d;$d')"
+SNIPPET="$(sed -n "/ bash -s 2>\/dev\/null <<'SH'\$/,/^SH\$/p" "$SCRIPT_UNDER_TEST" | sed '1d;$d')"
 if [ -z "$SNIPPET" ]; then
     fail "could not extract the in-container check from $SCRIPT_UNDER_TEST"
 else
@@ -610,12 +616,10 @@ for hang in python3 /env/bin/python bash; do
 done
 # Every docker call is bounded: no line outside comments and echo calls runs docker without it.
 check "every docker call in the script goes through bounded" 0 \
-    "$(grep -vE '^[[:space:]]*(#|echo )' "$SCRIPT_UNDER_TEST" | grep -E 'docker |"\$\{COMPOSE\[@\]\}"' \
-        | grep -v '^COMPOSE=' | grep -vc 'bounded ')"
-# shellcheck disable=SC2016
-nested='"$(bounded "${COMPOSE[@]}" ps -q frappe 2>/dev/null)"'
-check "a nested docker call is bounded too (inspect wraps ps)" 1 \
-    "$(grep -F 'bounded sudo docker inspect' "$SCRIPT_UNDER_TEST" | grep -cF "$nested")"
+    "$(grep -vE '^[[:space:]]*(#|echo )' "$SCRIPT_UNDER_TEST" | grep -E 'docker |"\$\{(COMPOSE|EXEC)\[@\]\}"' \
+        | grep -vE '^[[:space:]]*(COMPOSE|EXEC)=' | grep -vc 'bounded ')"
+check "both calls that find the container's start time are bounded" "1 1" \
+    "$(grep -cF 'bounded "${COMPOSE[@]}" ps -q frappe' "$SCRIPT_UNDER_TEST") $(grep -c 'bounded sudo docker inspect .*StartedAt' "$SCRIPT_UNDER_TEST")"
 echo
 
 # T18 — anti-vacuity: the script before the bound waits on the same hung container.
@@ -664,6 +668,40 @@ if git -C "$SCRIPT_DIR" show "$PRE_WINDOW_REF:.github/scripts/remote/verify-site
 else
     fail "could not read $PRE_WINDOW_REF:.github/scripts/remote/verify-site.sh -- the control did not run (fetch full history)"
 fi
+echo
+
+# T20 — a site that runs in a blue or green slot (VC-891): the same checks, in the slot's containers.
+echo "T20: the checks run in the live slot's containers"
+slot_run() { # $1 = port in the upstream file; env from the caller
+    S20="$(mktemp -d "$WORK/s20.XXXX")"; make_stubs "$S20/bin" "${CODE:-200}"
+    printf 'upstream erp_active {\n    server 127.0.0.1:%s;\n}\n' "$1" > "$S20/upstream.conf"
+    MODE=slots UPSTREAM="$S20/upstream.conf" DOCKER_LOG="$S20/calls" run_verify "$SCRIPT_UNDER_TEST" "$S20/bin" "$S20"
+}
+targets() { grep '^exec -i ' "$S20/calls" | grep -oE 'erp-(blue|green)-[a-z-]+-1' | sort -u | xargs; }
+OLD_CONTAINER_RUNS=false slot_run 8001
+check "green: verified in its own containers" "0 erp-green-files-push-1 erp-green-scheduler-1 erp-green-web-1" "$(cat "$S20/status") $(targets)"
+check "green: the scheduler is timed from its own container's start" 1 "$(grep -c '^inspect .*StartedAt.* erp-green-scheduler-1$' "$S20/calls")"
+OLD_CONTAINER_RUNS=false slot_run 8000
+check "blue: verified in its own containers" "0 erp-blue-files-push-1 erp-blue-scheduler-1 erp-blue-web-1" "$(cat "$S20/status") $(targets)"
+slot_run 8000
+check "back on the old container: verified there" "0 0 yes" "$(cat "$S20/status") $(grep -c 'exec -i' "$S20/calls") $(grep -q 'exec -T frappe' "$S20/calls" && echo yes)"
+slot_run 8001
+check "green is live while the old container still runs" "erp-green-files-push-1 erp-green-scheduler-1 erp-green-web-1" "$(targets)"
+SCHEDULER_STATES=stalled slot_run 8001
+check "a slot whose scheduler does not run fails" 1 "$(cat "$S20/status")"
+BACKUP_STATE=missing:stopped:set slot_run 8001
+check "a slot without its file push fails" 1 "$(cat "$S20/status")"
+CODE=fail slot_run 8001
+check "a failure saves the slot's logs on the box, not in the job output" "1 yes 0" \
+    "$(cat "$S20/status") $(grep -q 'logs --tail=100 erp-green-web-1' "$S20/var-log/erp-deploy/last-failure.log" && echo yes) $(cat "$S20/stdout" "$S20/stderr" | grep -c "$MARKER")"
+mkdir -p "$WORK/proc20/7" "$WORK/proc20-none/7"
+echo bash | tee "$WORK/proc20/7/comm" > "$WORK/proc20-none/7/comm"
+printf 'bash\0/home/frappe/release/slot.sh\0files-push\0' > "$WORK/proc20/7/cmdline"
+printf 'bash\0/home/frappe/release/slot.sh\0web\0' > "$WORK/proc20-none/7/cmdline"
+push_state() { env -i PATH=/usr/bin:/bin PROC_DIR="$1" CRON_FILE="$WORK/none" BUCKET_NAME="$2" bash -s <<< "$SNIPPET"; }
+check "the push loop counts as the backup job" installed:running:set "$(push_state "$WORK/proc20" bucket)"
+check "a push without a bucket does not" installed:running:unset "$(push_state "$WORK/proc20" '')"
+check "a container without the push loop does not" missing:stopped:set "$(push_state "$WORK/proc20-none" bucket)"
 echo
 
 echo "-----------------------------------------"
