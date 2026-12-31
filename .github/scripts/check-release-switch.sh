@@ -352,7 +352,7 @@ check "the job from before the first kill finished, once" "1 1" "$(job_rows kill
 has_column() { sql "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = '$database' AND table_name = 'tabToDo' AND column_name = '$1'"; }
 
 step "A release with a reviewed migration, with the old release still answering"
-reviewed_pair="$(erp preflight erp-check:migrates 2>&1 | sed -nE 's/.*\(from ([0-9a-f]{16}) to ([0-9a-f]{16})\).*/"from": "\1", "to": "\2"/p')"
+reviewed_pair="$({ erp preflight erp-check:migrates 2>&1 || true; } | sed -nE 's/.*\(from ([0-9a-f]{16}) to ([0-9a-f]{16})\).*/"from": "\1", "to": "\2"/p')"
 [ -n "$reviewed_pair" ] || die "the refusal does not name the pair to review"
 echo "{\"reviewed\": [{$reviewed_pair, \"both_versions_work\": \"adds one field\"}]}" > release-compat.json
 long_job erp-blue-web-1 migration 30
