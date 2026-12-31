@@ -2,11 +2,12 @@
 
 Prints one line of state words or numbers and never site data: the caller's output is public.
 
-Usage: slot_task.py <one of TASKS>
+Usage: slot_task.py <one of TASKS> [arguments of that task]
 """
 
 import os
 import sys
+from datetime import datetime
 
 
 def running_jobs(frappe):
@@ -21,10 +22,16 @@ def pending_jobs(frappe):
 	return running_jobs(frappe) + sum(queue.count for queue in get_queues())
 
 
-def workers(frappe):
+def workers(frappe, hostname, started):
+	"""Workers registered by this container since it started.
+
+	A worker that was killed stays registered for minutes, so counting every worker would fail a good
+	release after a crash.
+	"""
 	from frappe.utils.background_jobs import get_workers
 
-	return len(get_workers())
+	since = datetime.fromisoformat(started)
+	return sum(1 for w in get_workers() if w.hostname == hostname and w.birth_date and w.birth_date >= since)
 
 
 def free_connections(frappe):
@@ -108,7 +115,7 @@ def main(argv):
 	frappe.init(os.environ["SITE_NAME"], sites_path=".")
 	frappe.connect()
 	try:
-		print(task(frappe))
+		print(task(frappe, *argv[2:]))
 	finally:
 		frappe.destroy()
 

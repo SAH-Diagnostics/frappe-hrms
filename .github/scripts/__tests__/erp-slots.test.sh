@@ -65,6 +65,7 @@ if (os.environ.get("KILL_AT") and re.search(os.environ["KILL_AT"], line)):
 if a[0] == "inspect":
     n = a[-1]
     if not (C / n).exists(): sys.exit(1)
+    if "Hostname" in line: print(f"host-of-{n} 2026-01-01T00:00:00.123456789Z")
     if "Running" in line: print("true" if up(n) else "false")
     if "Health" in line: print("healthy" if up(n) else "starting")
     sys.exit(0)
@@ -81,7 +82,7 @@ if a[0] in ("start", "stop"):
 if a[0] == "exec" and "redis-cli" in a: log("queue " + ("suspend" if "SET" in a else "resume")); sys.exit(0)
 if a[0] == "update": log(line); (W / "policy").write_text(a[2]); sys.exit(0)
 if a[0] == "exec":
-    n = next(x for x in a if x.startswith("erp-") or x == LEGACY); t = a[-1]
+    n = next(x for x in a if x.startswith("erp-") or x == LEGACY); t = "workers" if "workers" in a else a[-1]
     if not up(n): sys.exit(1)
     slot = "legacy" if n == LEGACY else n.split("-")[1]
     if "cron" in a: log(f"cron {t}"); sys.exit(0)
@@ -96,7 +97,7 @@ if a[0] == "exec":
     if t == "running-jobs":
         left = int((W / "jobs").read_text()); (W / "jobs").write_text(str(max(left - 1, 0) if left < 900 else left)); print(1 if left else 0); sys.exit(0)
     log(f"{t} {slot}")
-    print({"workers": sum(up(f"erp-{s}-worker-1") for s in ("blue", "green")), "free-connections": os.environ.get("CONNECTIONS", "80"),
+    print({"workers": int(a[-2:] == [f"host-of-erp-{slot}-worker-1", "2026-01-01T00:00:00.123456789Z"] and up(f"erp-{slot}-worker-1") and not os.environ.get("NO_WORKER") == slot), "free-connections": os.environ.get("CONNECTIONS", "80"),
            "files": os.environ.get("FILES", "public:ok private:ok"), "save-cache": "saved", "clear-cache": "cleared"}[t]); sys.exit(0)
 if a[0] == "compose":
     if "compose.shared.yml" in line: log("shared up"); sys.exit(0)
@@ -296,6 +297,8 @@ check "R4 the public site fails after the switch: rolled back" "1 $back" "$(BROK
 check "R4 traffic goes back before the workers are waited for" yes "$(in_order '^traffic green' '^traffic blue' '^stop erp-green-scheduler' '^stop -t 1560 erp-green-worker' '^start .*erp-blue-worker')"
 check "R4 what the failed release held in its cache is saved" yes "$(in_order '^traffic green' '^save-cache green' '^traffic blue')"
 check "R4 the failed release cannot be rolled back to" "1 $back" "$(erp rollback) $(state)"
+reset blue
+check "R4 its worker never registers on the queue: rolled back" "1 1 $back" "$(NO_WORKER=green erp release erp:v2) $(said 'its worker is not on the queue') $(state)"
 reset blue
 check "R4 the new background services do not start: rolled back" "1 $back" "$(FAIL_ON='background.*SLOT=green' erp release erp:v2) $(state)"
 echo

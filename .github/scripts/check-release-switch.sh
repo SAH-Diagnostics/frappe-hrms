@@ -76,7 +76,7 @@ sql() { docker exec -e MYSQL_PWD="$password" erp-check-db mysql -h 127.0.0.1 -u 
 job_rows() { sql "SELECT CONCAT(SUM(description = 'start $1'), ' ', SUM(description = 'end $1')) FROM tabToDo"; }
 
 long_job() { # $1 = container of the live web server, $2 = name, $3 = seconds; returns once it runs
-    docker exec -i -w "$SITES" "$1" ../env/bin/python - <<PY
+    docker exec -i -w "$SITES" "$1" /home/frappe/frappe-bench/env/bin/python - <<PY
 import frappe
 frappe.init("$SITE")
 frappe.connect()
@@ -166,6 +166,7 @@ variant no-web "sed -i -E 's/^( +web\\)).*/\\1 exit 1 ;;/' /home/frappe/release/
 variant no-worker "sed -i -E 's/^( +worker\\)).*/\\1 exit 1 ;;/' /home/frappe/release/slot.sh && grep -qE '^ +worker\\) exit 1 ;;' /home/frappe/release/slot.sh"
 
 step "The server as it is today: one container behind nginx"
+# Killed, not stopped: the worker stays registered on the queue for minutes, as after a server crash.
 docker ps --all --quiet --filter name=^erp-blue- --filter name=^erp-green- | xargs docker rm --force --volumes > /dev/null
 key="$(docker run --rm --mount "$SITE_MOUNT" erp-check:one python3 -c "import json; print(json.load(open('$SITES/$SITE/site_config.json'))['encryption_key'])")"
 cat > "$env_file" <<ENV

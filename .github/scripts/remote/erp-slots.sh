@@ -85,11 +85,11 @@ compose() { # $1 = slot, then a compose command
         docker compose --env-file "$dir/env" -f "$dir/compose.slot.yml" "$@"
 }
 
-task() { # $1 = slot, $2 = task of docker/slot_task.py; the legacy container does not carry that file
+task() { # $1 = slot, then a task of docker/slot_task.py; the legacy container does not carry that file
     local file=/home/frappe/release/slot_task.py input=/dev/null
     [ "$1" != legacy ] || { file=-; input="$SLOT_FILES/slot_task.py"; }
     timeout -k 10 120 docker exec -i -w /home/frappe/frappe-bench/sites "$(box "$1" web)" \
-        /home/frappe/frappe-bench/env/bin/python "$file" "$2" 2>> "$LOG" < "$input"
+        /home/frappe/frappe-bench/env/bin/python "$file" "${@:2}" 2>> "$LOG" < "$input"
 }
 number() { [[ "$1" =~ ^-?[0-9]+$ ]]; }
 
@@ -263,14 +263,15 @@ verify_live() { # $1 = slot
         state=""
         [ "$(http --resolve "$PUBLIC_DOMAIN:443:127.0.0.1" "https://$PUBLIC_DOMAIN/login")" = 200 ] || state="the public login page does not answer"
         [ "$(background_of "$1" | wc -l)" -eq "$(wc -w <<< "$BACKGROUND")" ] || state="a background service is not running"
-        workers="$(task "$1" workers)"
-        [ "$workers" = 1 ] || state="${workers:-unknown} workers on the queue instead of 1"
+        # shellcheck disable=SC2046
+        workers="$(task "$1" workers $(docker inspect -f '{{.Config.Hostname}} {{.State.StartedAt}}' "$(box "$1" worker)" 2>> "$LOG"))"
+        [ "$workers" = 1 ] || state="its worker is not on the queue (count: ${workers:-unknown})"
         [ -n "$state" ] || break
         [ "$waited" -lt "$VERIFY_TIMEOUT" ] || { no "$1 is live but $state"; return 1; }
         sleep "$POLL"
         waited=$((waited + POLL))
     done
-    say "✓ $1 is live: the public login page answers and one worker is on the queue"
+    say "✓ $1 is live: the public login page answers and its worker is on the queue"
 }
 
 save_cache() { [ "$(task "$1" save-cache)" = saved ] || no "$1: data held only in its cache could not be saved"; }
