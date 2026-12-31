@@ -592,11 +592,13 @@ if require_file T16 "$path"; then
             END { blocks = 0; bad = 0
                 for (b in has) { blocks++; for (i = 1; i <= 4; i++) if (!h[b, i]) bad++ }
                 print blocks ":" bad }' "$conf")"
-        check "T16 vhost: both header blocks (server, /assets) carry all four security headers" "2:0" "$missing"
+        check "T16 vhost: the three header blocks (server, /assets, old assets) carry all four security headers" "3:0" "$missing"
         # Parity with Virtual Clinics: two-year HSTS on subdomains, never preload (a browser
         # list entry for the whole registrable domain, slow to undo).
-        check "T16 vhost: HSTS is max-age=63072000; includeSubDomains in both header blocks" 2 \
+        check "T16 vhost: HSTS is max-age=63072000; includeSubDomains in all three header blocks" 3 \
             "$(grep -cF 'add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;' "$conf")"
+        check "T16 vhost: an asset the live slot does not have comes from the folder erp-slots.sh keeps old ones in" "1 1 1" \
+            "$(grep -cF 'error_page 404 = @old_assets;' "$conf") $(grep -cF 'proxy_intercept_errors on;' "$conf") $(grep -cF "root $(sed -nE 's/^OLD_ASSETS="\$\{OLD_ASSETS:-([^}]+)\}".*/\1/p' "$REPO_ROOT/.github/scripts/remote/erp-slots.sh");" "$conf")"
         check "T16 vhost: HSTS never asks for preload" 0 "$(grep -ci 'preload' "$conf")"
         check "T16 vhost: server_tokens off in both server blocks" 2 \
             "$(grep -cE '^[[:space:]]*server_tokens[[:space:]]+off;' "$conf")"
@@ -873,13 +875,15 @@ cat > "$T19_CALLS.stdin.$n"
 [ -z "${T19_SSH_FAILS:-}" ] || exit 1
 STUB
 cp "$t19_run/bin/ssh" "$t19_run/bin/scp"
+printf '#!/usr/bin/env bash\necho 1000000\n' > "$t19_run/bin/docker"
+printf '#!/usr/bin/env bash\ncat\n' > "$t19_run/bin/zstd"
 chmod +x "$t19_run"/bin/*
 run_script() { # $1 = script, rest = its arguments up to the user; prints the exit status
     local script="$1" rc=0
     shift
     rm -f "$t19_run"/calls*
     : > "$t19_run/calls"
-    PATH="$t19_run/bin:$PATH" T19_CALLS="$t19_run/calls" \
+    PATH="$t19_run/bin:$PATH" T19_CALLS="$t19_run/calls" PUBLIC_DOMAIN=erp.invalid POLL_INTERVAL=0 MAX_MISSES=2 \
         bash "$t19_run/scripts/$script" "$@" > /dev/null 2>&1 < /dev/null || rc=$?
     echo "$rc"
 }
@@ -890,9 +894,11 @@ for name in $ssh_scripts; do
         setup-certbot.sh)         set -- erp.invalid ops@erp.invalid ;;
         setup-backup-cron.sh)     set -- erp.invalid bucket 1 ;;
         deploy-docker-app.sh)     set -- https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml ;;
+        release-erp-slot.sh)      set -- release sah-erp:x https://erp.invalid/r.git /home/u/.env ;;
+        send-release-image.sh)    set -- sah-erp:x ;;
         *)                        set -- ;;
     esac
-    if [ "$name" = deploy-docker-app.sh ]; then
+    if [ "$name" = deploy-docker-app.sh ] || [ "$name" = release-erp-slot.sh ]; then
         set -- "$@" u host.invalid 22 staging "$t19_run/key"
     else
         set -- "$@" u host.invalid 22 "$t19_run/key"
@@ -905,9 +911,11 @@ done
 deploy_args="https://erp.invalid/r.git /opt/app /home/u/.env docker-compose.yml u host.invalid 22 staging $t19_run/key"
 # shellcheck disable=SC2086
 run_script deploy-docker-app.sh $deploy_args > /dev/null
-check "T19 deploy-docker-app.sh: opens four SSH sessions (non-vacuous)" 4 "$(grep -c '^ssh ' "$t19_run/calls")"
+check "T19 deploy-docker-app.sh: opens five SSH sessions (non-vacuous)" 5 "$(grep -c '^ssh ' "$t19_run/calls")"
 check "T19 deploy-docker-app.sh: the first session is the boot log check, with the new env file" "yes yes" \
     "$(cmp -s "$t19_run/calls.stdin.1" "$REPO_ROOT/.github/scripts/remote/check-boot-log.sh" && echo yes || echo no) $(head -1 "$t19_run/calls" | grep -qE 'bash -s -- /home/u/\.env$' && echo yes || echo no)"
+check "T19 deploy-docker-app.sh: the second refuses a server whose site runs in a slot" yes \
+    "$(cmp -s "$t19_run/calls.stdin.2" "$REPO_ROOT/.github/scripts/remote/refuse-live-slot.sh" && echo yes || echo no)"
 # shellcheck disable=SC2086
 rc="$(T19_SSH_FAILS=1 run_script deploy-docker-app.sh $deploy_args)"
 check "T19 deploy-docker-app.sh: a failed boot log check ends the deploy before anything else runs" "yes 1" \
@@ -1106,7 +1114,7 @@ if require_file T20 "$path"; then
     check "T20 $IMAGE_WORKFLOW: never runs with the base repository's token (pull_request_target)" 0 "$(grep -c 'pull_request_target' <<< "$body")"
     check "T20 $IMAGE_WORKFLOW: logs in to no registry and pushes nothing" 0 "$(grep -cE 'docker (login|push)|--push|configure-aws-credentials' <<< "$body")"
     check "T20 $IMAGE_WORKFLOW: the job has a limit" 1 "$(grep -cE '^    timeout-minutes: [0-9]+$' <<< "$body")"
-    check "T20 $IMAGE_WORKFLOW: builds, then checks the image, then runs two slots from it" "build-release-image check-release-image check-release-slots" \
+    check "T20 $IMAGE_WORKFLOW: builds, then checks the image, then runs two slots from it, then switches between them" "build-release-image check-release-image check-release-slots check-release-switch" \
         "$(sed -nE 's#.*bash \.github/scripts/((build|check)-release-[a-z]+)\.sh.*#\1#p' <<< "$body" | tr '\n' ' ' | sed 's/ $//')"
 fi
 echo

@@ -494,3 +494,89 @@ What is proved only by CI or by the first deploy after merge:
 - Production: only after this PR is promoted from `staging` to `main`; until then `main` still runs the workflow in finding 2.
 
 What this PR does not and cannot prove: that the leaked values are no longer valid. That is runbook steps 0a and 0b, and it is owed.
+
+## 13 Blue-green releases: runbook (VC-891)
+
+Staging and production still deploy in place (`DEPLOY_STRATEGY: inplace` in each deploy workflow). This section applies to an environment from its first slot release.
+
+### 13.1 How a release goes live
+
+The ERP runs in one of two slots, blue (port 8000) or green (port 8001). Both use the same database, site files and job queue. `/etc/nginx/conf.d/erp-upstream.conf` is the only record of the live slot. Never edit it by hand.
+
+A release starts in the other slot, without background services, and is checked there. Then `remote/erp-slots.sh` makes the switch:
+
+1. The live slot's scheduler stops and running jobs finish. If they take more than 10 minutes, the release is abandoned and nothing is cut short.
+2. nginx sends new requests to the new slot. Open requests finish on the old one.
+3. The new slot starts its worker, scheduler and file push. Queued jobs wait in the shared queue until then.
+4. The public site and the new worker are checked. If either fails, traffic and work go back by themselves.
+5. The old slot is stopped and kept for a rollback.
+
+The run is a systemd unit on the server. A lost SSH session or a cancelled workflow does not stop it.
+
+**A traffic switch alone is safe only between steps 2 and 3**, before the new slot does background work. After that the work has to move too, which `rollback` does. Do not switch traffic by hand.
+
+### 13.2 Release modes
+
+Run the environment's deploy workflow by hand and choose `release_mode`.
+
+| Mode | Use it when |
+|------|-------------|
+| `normal` | Any release. It follows `DEPLOY_STRATEGY` |
+| `rollback` | The live release is bad. It goes back to the previous one, with its background work. It is refused when the previous release was not shown to work on the current database |
+| `reconcile` | A run was interrupted, or the workflow stopped following it. It leaves one live slot with all the background work. It also runs at every server start |
+| `maintenance` | A release needs a database migration that the live release cannot work with (13.5). Needs `DEPLOY_STRATEGY: bluegreen` |
+| `reopen` | `maintenance` failed and the database has been restored |
+| `retire-legacy` | Once, after the first move, when nobody needs to go back to the old container |
+| `in-place` | The old way, with downtime. It is refused once a slot is live |
+
+To see the state on the server: `sudo erp-slots status`. Details of the last run: `sudo cat /var/lib/erp-slots/last.log`. Container logs of either slot: `sudo journalctl CONTAINER_TAG=erp`. These can hold host names and settings, so do not paste them in a public place.
+
+### 13.3 Switching an environment to blue-green
+
+Do staging first, and rehearse there. For production, start after 18:00 Europe/London, with a named engineer who can check the site and roll back.
+
+1. Run the environment's nginx workflow. It installs the vhost that uses the upstream file, and creates that file on port 8000. Check that the site answers.
+2. Make a database snapshot.
+3. Merge a change that sets `DEPLOY_STRATEGY: bluegreen` and needs no migration. That deploy is the first move.
+4. Check sign-in, a file, and a background job.
+5. When going back is no longer needed, run `retire-legacy`. The next release needs that port.
+
+### 13.4 The first move, and why the old container must stay off
+
+The old container has its own job queue, so its jobs finish there. It then stays on without work, so that `rollback` can return to it.
+
+**Once a slot is live, never start `docker-frappe-1` again.** Its boot migrates the database and copies S3 over the site files. Its restart policy is off for that reason. If a reboot stops it during the move, `reconcile` completes the move to green, whichever way it was going. Jobs the old container had not run yet are then not run, and the run says so. After that there is no way back to the old container.
+
+### 13.5 Releases that need a database migration
+
+`normal` refuses them and prints two ids: `from ... to ...`.
+
+**When both releases work on the new layout** (for example, one optional field is added), add an entry to `docker/release-compat.json` and have it reviewed. The format is described in `docker/release_compat.py`. Release it on staging, roll back and release again, then add the link of that run as `rehearsal`. Production does not build without it.
+
+**Otherwise use `maintenance`.** Everyone gets a 503 while it runs, and there is no rollback.
+
+1. Check that the database has automated backups, so that it can be restored to a point in time.
+2. Agree a window, and make a database snapshot just before.
+3. Run `maintenance` with the id of that snapshot. The workflow only checks the form of the id, not that the snapshot exists.
+4. Check sign-in, a file, and a background job.
+
+If the migration fails, the site stays closed. Choose one:
+
+- **Correct the release** and run `maintenance` again. The first snapshot stays the one to go back to.
+- **Restore the database:**
+  1. Restore to the point in time that the run printed. The snapshot is older, and restoring it loses what was saved in between.
+  2. A restored RDS database is a new instance with a new address. Rename the failed instance, then give the restored one the old name, so that the address stays the same. Check that it has the same security groups and parameter group.
+  3. Run `reopen`. It refuses a database that still holds the failed migration.
+  4. Keep the failed instance until the site has been checked.
+
+### 13.6 When something goes wrong
+
+| What you see | What to do |
+|--------------|------------|
+| "run reconcile first" | Run `reconcile` |
+| "still running" or "the server stopped answering" | The run goes on, on the server. Wait, then run `reconcile` |
+| "another run is changing the slots" | Wait for it. Do not stop the unit |
+| "the migration still runs" | Wait. Never stop the `migrate` container. Then run `reconcile` |
+| "THE SITE STAYS CLOSED" | 13.5 |
+| The site is up but jobs do not run | `sudo erp-slots status`, then `reconcile` |
+| "MB of memory available" or "MB of disk free" | Nothing was changed. Free some space, or resize the server, and release again |

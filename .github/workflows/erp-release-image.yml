@@ -10,6 +10,11 @@ on:
       - '.github/scripts/build-release-image.sh'
       - '.github/scripts/check-release-image.sh'
       - '.github/scripts/check-release-slots.sh'
+      - '.github/scripts/check-release-switch.sh'
+      - '.github/scripts/remote/erp-slots.sh'
+      - '.github/scripts/remote/run-erp-slots.sh'
+      - '.github/scripts/remote/verify-site.sh'
+      - '.github/scripts/render-nginx-conf.sh'
       - '.github/workflows/erp-release-image.yml'
   workflow_dispatch:
 
@@ -62,3 +67,8 @@ jobs:
       - name: Run two slots from the loaded image
         timeout-minutes: 30
         run: bash .github/scripts/check-release-slots.sh "$IMAGE"
+
+      # On the site the step above made: releases, rollbacks and killed runs behind a real nginx.
+      - name: Switch between slots under load
+        timeout-minutes: 40
+        run: bash .github/scripts/check-release-switch.sh "$IMAGE"

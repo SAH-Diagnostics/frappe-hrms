@@ -39,11 +39,9 @@ SECURITY_HEADERS='add_header Strict-Transport-Security "max-age=63072000; includ
         add_header X-Frame-Options "SAMEORIGIN" always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;'
 
+# `erp_active` is defined in conf.d/erp-upstream.conf, which records the live slot. It is not in
+# this file, because installing the vhost again would then undo a switch (VC-891).
 cat > "$OUTPUT" << EOF
-upstream frappe {
-    server localhost:8000;
-}
-
 server {
     listen 80;
     server_name $DOMAIN;
@@ -72,7 +70,7 @@ server {
     $SECURITY_HEADERS
 
     location / {
-        proxy_pass http://frappe;
+        proxy_pass http://erp_active;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
@@ -81,7 +79,19 @@ server {
     }
 
     location /assets {
-        proxy_pass http://frappe;
+        proxy_pass http://erp_active;
+        proxy_intercept_errors on;
+        error_page 404 = @old_assets;
+        expires 7d;
+        add_header Cache-Control "public, immutable";
+        $SECURITY_HEADERS
+    }
+
+    # Built files of earlier releases, for browser tabs opened before a switch (VC-891).
+    # .github/scripts/remote/erp-slots.sh fills this folder.
+    location @old_assets {
+        root /var/cache/erp-old-assets;
+        try_files \$uri =404;
         expires 7d;
         add_header Cache-Control "public, immutable";
         $SECURITY_HEADERS

@@ -31,6 +31,7 @@ COMPOSE_FILE="${2:?COMPOSE_FILE is required}"
 HEALTHCHECK_URL="${3:-http://localhost:8000}"
 TIMEOUT_SECONDS="${4:-900}"
 INTERVAL_SECONDS="${5:-15}"
+MODE="${6:-in-place}"   # `slots`: the site runs in a blue or green slot, or can (VC-891)
 FAILURE_LOG_DIR="${FAILURE_LOG_DIR:-/var/log/erp-deploy}"
 FAILURE_LOG="$FAILURE_LOG_DIR/last-failure.log"
 
@@ -45,6 +46,28 @@ COMPOSE=(sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE")
 EXEC_TIMEOUT="${EXEC_TIMEOUT:-120}"
 bounded() { timeout -k 10 "$EXEC_TIMEOUT" "$@"; }
 
+# Where the checks below run. The old container does everything; a slot has a container per task.
+EXEC=("${COMPOSE[@]}" exec -T)
+WEB=frappe
+SCHEDULER=frappe
+PUSH=frappe
+SLOT=""
+if [ "$MODE" = slots ]; then
+    # The same rule as live_slot in erp-slots.sh: port 8000 is the old container while that runs.
+    if grep -qs '127\.0\.0\.1:8001;' "${UPSTREAM:-/etc/nginx/conf.d/erp-upstream.conf}"; then
+        SLOT=green
+    elif [ "$(bounded sudo docker inspect -f '{{.State.Running}}' docker-frappe-1 2>/dev/null)" != true ]; then
+        SLOT=blue
+    fi
+    echo "live: ${SLOT:-the old container}"
+fi
+if [ -n "$SLOT" ]; then
+    EXEC=(sudo docker exec -i)
+    WEB="erp-$SLOT-web-1"
+    SCHEDULER="erp-$SLOT-scheduler-1"
+    PUSH="erp-$SLOT-files-push-1"
+fi
+
 # A site that answers can still be one deploy away from losing its data: stored secrets are
 # encrypted with site_config's encryption_key, and site_config only survives the next
 # `compose down` when the site directory is the frappe-site-data volume mounted in place.
@@ -54,7 +77,7 @@ bounded() { timeout -k 10 "$EXEC_TIMEOUT" "$@"; }
 # Prints one state word; never the key. SITE_DIR and MOUNTINFO are overridable for the tests.
 check_site_persistence() {
     local state
-    state="$(bounded "${COMPOSE[@]}" exec -T frappe python3 - 2>/dev/null <<'PERSIST_PY'
+    state="$(bounded "${EXEC[@]}" "$WEB" python3 - 2>/dev/null <<'PERSIST_PY'
 import json, os
 site_dir = os.environ.get("SITE_DIR") or "/home/frappe/frappe-bench/sites/" + os.environ.get("SITE_NAME", "")
 mountinfo = os.environ.get("MOUNTINFO") or "/proc/self/mountinfo"
@@ -105,7 +128,7 @@ SCHEDULER_TIMEOUT="${SCHEDULER_TIMEOUT:-600}"
 SCHEDULER_INTERVAL="${SCHEDULER_INTERVAL:-30}"
 SCHEDULER_PAUSED=0
 scheduler_state() { # $1 = container start time (UTC, RFC 3339)
-    bounded "${COMPOSE[@]}" exec -T -e VERIFY_BASELINE="$1" -w /home/frappe/frappe-bench/sites frappe \
+    bounded "${EXEC[@]}" -e VERIFY_BASELINE="$1" -w /home/frappe/frappe-bench/sites "$SCHEDULER" \
         /home/frappe/frappe-bench/env/bin/python - 2>/dev/null <<'SCHED_PY'
 import datetime, os
 site = os.environ.get("SITE_NAME", "")
@@ -140,7 +163,9 @@ SCHED_PY
 
 check_scheduler() {
     local started state rc elapsed=0 attempt=0
-    started="$(bounded sudo docker inspect -f '{{.State.StartedAt}}' "$(bounded "${COMPOSE[@]}" ps -q frappe 2>/dev/null)" 2>/dev/null)" || started=""
+    local container="$SCHEDULER"
+    [ -n "$SLOT" ] || container="$(bounded "${COMPOSE[@]}" ps -q frappe 2>/dev/null)"
+    started="$(bounded sudo docker inspect -f '{{.State.StartedAt}}' "$container" 2>/dev/null)" || started=""
     if [ -z "$started" ]; then
         echo "FATAL: scheduler check failed (state: no-container)." >&2
         return 1
@@ -202,14 +227,16 @@ check_scheduler() {
 # container. Since bucket-env.sh now fails closed, a job installed without a bucket FATALs into
 # the push log every hour and the deploy stays green -- the VC-669 shape again, one layer in.
 # Prints one state word: job:cron:bucket, or "off".
+# In a slot the push is a loop in its own container instead of a cron job (docker/slot.sh).
 check_files_backup() {
     local state
-    state="$(bounded "${COMPOSE[@]}" exec -T frappe bash -s 2>/dev/null <<'SH'
+    state="$(bounded "${EXEC[@]}" "$PUSH" bash -s 2>/dev/null <<'SH'
 [ "$(printenv FILES_BACK_UP_HOURS)" = "off" ] && { echo off; exit 0; }
 job=missing
 cron=stopped
 bucket=unset
 grep -qE '^[0-9*/,-]+( [0-9*/,-]+){4} frappe ' "${CRON_FILE:-/etc/cron.d/frappe-files-backup}" 2>/dev/null && job=installed
+grep -qsa files-push "${PROC_DIR:-/proc}"/[0-9]*/cmdline && { job=installed; cron=running; }
 for comm in "${PROC_DIR:-/proc}"/[0-9]*/comm; do
     [ "$(cat "$comm" 2>/dev/null)" = cron ] && { cron=running; break; }
 done
@@ -309,7 +336,12 @@ if sudo install -d -m 700 "$FAILURE_LOG_DIR" \
         echo "=== Container status ==="
         bounded sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" ps 2>&1 || true
         echo "=== Last 100 log lines ==="
-        bounded sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" logs --tail=100 2>&1 || true
+        if [ -n "$SLOT" ]; then
+            bounded sudo docker ps --all 2>&1 || true
+            for name in "$WEB" "$SCHEDULER" "$PUSH" "erp-$SLOT-worker-1"; do bounded sudo docker logs --tail=100 "$name" 2>&1 || true; done
+        else
+            bounded sudo docker compose --env-file "$DEPLOY_DIR/.env" -f "$COMPOSE_FILE" logs --tail=100 2>&1 || true
+        fi
     } | sudo tee "$FAILURE_LOG" >/dev/null || true
     sudo chmod 600 "$FAILURE_LOG" || true
     echo "Container status and logs saved on the box to $FAILURE_LOG (root-only)." >&2

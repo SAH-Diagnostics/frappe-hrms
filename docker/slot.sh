@@ -4,13 +4,14 @@ set -euo pipefail
 # slot.sh
 # Purpose: Start one process of an ERP slot inside the release image (VC-891)
 # Arguments:
-#   $1 - web | worker | scheduler | socketio | files-push | configure
+#   $1 - web | worker | scheduler | socketio | files-push | configure | migrate
 #
 # The other slot is serving users from the same database and the same site folder, so this never
-# creates, migrates or restores a site and never writes the encryption key. docker/init.sh still
-# does those for local development and the in-place deploy.
+# creates or restores a site and never writes the encryption key. docker/init.sh still does those for
+# local development and the in-place deploy. Only the `migrate` role changes the database layout, and
+# only .github/scripts/remote/erp-slots.sh starts it.
 
-ROLE="${1:?Usage: slot.sh web|worker|scheduler|socketio|files-push|configure}"
+ROLE="${1:?Usage: slot.sh web|worker|scheduler|socketio|files-push|configure|migrate}"
 
 BENCH_DIR="${BENCH_DIR:-/home/frappe/frappe-bench}"
 RELEASE_DIR="${RELEASE_DIR:-/home/frappe/release}"
@@ -65,6 +66,9 @@ conf.update(
     redis_socketio=os.environ["FRAPPE_REDIS_QUEUE"],
     default_site=os.environ["SITE_NAME"],
     webserver_port=443,
+    # A switch pauses the workers for minutes. Above this many waiting jobs, 500 unless it is set,
+    # Frappe answers 503 to every request that queues one, and so to most saves.
+    max_queued_jobs=10000,
 )
 with open(path + ".tmp", "w") as f:
     json.dump(conf, f, indent=1)
@@ -110,6 +114,14 @@ configure() {
     return "$status"
 }
 
+# A Frappe patch switches the MCP endpoint on, and a failed migration can have got that far.
+migrate_database() {
+    local status=0
+    "$PYTHON" -m frappe.utils.bench_helper frappe --site "$SITE_NAME" migrate || status=1
+    "$PYTHON" "$RELEASE_DIR/configure_mcp.py" "$SITE_NAME" || status=1
+    return "$status"
+}
+
 case "$ROLE" in
     web)        exec "$PYTHON" "$RELEASE_DIR/slot_serve.py" ;;
     worker)     exec "$PYTHON" -m frappe.utils.bench_helper frappe worker ;;
@@ -117,5 +129,6 @@ case "$ROLE" in
     socketio)   exec node "$BENCH_DIR/apps/frappe/socketio.js" ;;
     files-push) push_files ;;
     configure)  configure ;;
+    migrate)    migrate_database ;;
     *)          fail "unknown role '$ROLE'" ;;
 esac

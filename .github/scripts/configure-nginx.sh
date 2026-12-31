@@ -60,6 +60,8 @@ ssh -i "$SSH_KEY_PATH" -p "$LIGHTSAIL_PORT" -o StrictHostKeyChecking=accept-new 
 set -e
 
 VHOST=/etc/nginx/sites-available/$SITE_NAME
+UPSTREAM=/etc/nginx/conf.d/erp-upstream.conf
+UPSTREAM_CREATED=no
 
 # Keep the running vhost so a config nginx rejects is never left in place (VC-652).
 echo "=== Keeping the previous config ==="
@@ -67,6 +69,14 @@ if sudo test -f "\$VHOST"; then
     sudo cp -p "\$VHOST" "\$VHOST.previous"
 else
     sudo rm -f "\$VHOST.previous"
+fi
+
+# It says which slot is live, and only remote/erp-slots.sh changes it. A host without it still
+# serves from port 8000.
+if ! sudo test -f "\$UPSTREAM"; then
+    echo "=== Creating the upstream file ==="
+    printf 'upstream erp_active {\n    server 127.0.0.1:8000;\n}\n' | sudo tee "\$UPSTREAM" > /dev/null
+    UPSTREAM_CREATED=yes
 fi
 
 echo "=== Moving config to sites-available ==="
@@ -88,6 +98,7 @@ else
     else
         sudo rm -f "\$VHOST" /etc/nginx/sites-enabled/$SITE_NAME
     fi
+    [ "\$UPSTREAM_CREATED" = no ] || sudo rm -f "\$UPSTREAM"
     exit 1
 fi
 
