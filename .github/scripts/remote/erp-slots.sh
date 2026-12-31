@@ -50,6 +50,7 @@ JOB_TIMEOUT="${JOB_TIMEOUT:-600}"       # how long a release waits for running j
 WORKER_TIMEOUT="${WORKER_TIMEOUT:-1560}" # above Frappe's longest queue, 1500 seconds
 DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-330}"   # above the vhost's proxy_read_timeout, 300 seconds
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-120}"
+LEGACY_BOOT_TIMEOUT="${LEGACY_BOOT_TIMEOUT:-1500}" # the old container rebuilds itself when the server starts
 MIGRATE_TIMEOUT="${MIGRATE_TIMEOUT:-1500}" # how long to wait for a migration; it is never stopped
 POLL="${POLL:-5}"
 
@@ -400,9 +401,27 @@ resume_legacy() {
     say "✓ $LEGACY does the background work again"
 }
 
+# Stopped by a reboot in the middle of a move. Its restart policy is off by then, and it must stay
+# off: its boot would migrate the database and copy S3 over the site files.
+legacy_lost() { ! running "$LEGACY" && [ "$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$LEGACY" 2>> "$LOG")" != unless-stopped ]; }
+
+# Whichever way the move was going, green is the only side that can still serve.
+finish_without_legacy() { # $1 = live slot
+    warn "$LEGACY stopped during the move and must not be started again, so green takes over. Jobs it had not run yet will not run"
+    set_phase "cutover legacy green"
+    quiet docker start "$(box green cache)" "$(box green web)"
+    wait_healthy "$(box green web)" || { no "green does not start"; return 1; }
+    clear_cache green || return 1
+    [ "$1" = green ] || switch_traffic green || return 1
+    [ "$(task green record-schema "$(schema_id "$(image_of green)")")" = recorded ] || return 1
+    configure green
+    start_background green && verify_live green || return 1
+    rm -f "$STATE_DIR/previous"
+    set_phase idle
+    say "✓ green is live and runs the background services; there is no way back to $LEGACY"
+}
+
 finish_first_move() { # traffic is on green
-    # A reboot must not boot it again.
-    quiet docker update --restart no "$LEGACY" || return 1
     # Requests that were open during the switch can still have queued a job there.
     wait_queue_empty legacy "$WORKER_TIMEOUT" && save_cache legacy && clear_cache green || return 1
     [ "$(task green record-schema "$(schema_id "$(image_of green)")")" = recorded ] || return 1
@@ -432,6 +451,7 @@ finish_move_back() { # traffic is on the legacy container
 }
 
 do_move_back() {
+    running "$LEGACY" || { no "$LEGACY has stopped, so there is nothing to go back to; run reconcile"; return 1; }
     set_phase "rollback green legacy"
     quiet docker stop "$(box green scheduler)" || ! running "$(box green scheduler)" || return 1
     save_cache green || warn "continuing: getting the site back comes first"
@@ -440,7 +460,8 @@ do_move_back() {
 
 do_first_move() {
     set_phase "cutover legacy green"
-    if ! { pause_legacy && wait_queue_empty legacy "$JOB_TIMEOUT" && save_cache legacy && clear_cache green && switch_traffic green; }; then
+    if ! { pause_legacy && wait_queue_empty legacy "$JOB_TIMEOUT" && save_cache legacy && clear_cache green \
+        && quiet docker update --restart no "$LEGACY" && switch_traffic green; }; then
         if resume_legacy; then
             retire green
             set_phase idle
@@ -457,7 +478,16 @@ do_first_move() {
 }
 
 do_reconcile_legacy() { # $1 = live, $2 = phase; the legacy container is on one side of the unfinished run
+    local waited=0
     [ "$2" = idle ] || load_live_slot || return 1
+    if [ "$2" != idle ] && legacy_lost; then finish_without_legacy "$1"; return; fi
+    if [ "$1" = legacy ] && [ "$2" != idle ]; then
+        until [ "$(http http://127.0.0.1:8000/login)" = 200 ]; do
+            [ "$waited" -lt "$LEGACY_BOOT_TIMEOUT" ] || { no "$LEGACY does not answer"; return 1; }
+            sleep "$POLL"
+            waited=$((waited + POLL))
+        done
+    fi
     case "$1 $2" in
         "green cutover legacy green") finish_first_move ;;
         "legacy rollback green legacy") finish_move_back ;;
@@ -561,19 +591,21 @@ close_site() { # $1 = live slot
     done
     # Requests from before that moment can still write. A reload waits for them.
     reload_nginx || return 1
-    say "✓ the site is closed, and nothing has written to the database since $(date -u +%FT%TZ)"
+    date -u +%FT%TZ > "$STATE_DIR/closed-at" || return 1
+    say "✓ the site is closed, and nothing has written to the database since $(cat "$STATE_DIR/closed-at")"
 }
 
 open_old() { # $1 = live slot, $2 = the other; the database is as it was
     set_phase "maintenance $1 $2"
     clear_cache "$1" && [ "$(task "$1" open-site)" = opened ] && start_background "$1" && verify_live "$1" || return 1
     retire "$2"
-    rm -f "$STATE_DIR/previous" "$STATE_DIR/migrations" "$STATE_DIR/snapshot"
+    rm -f "$STATE_DIR/previous" "$STATE_DIR/migrations" "$STATE_DIR/snapshot" "$STATE_DIR/closed-at"
     set_phase idle
 }
 
 stays_closed() {
-    no "THE SITE STAYS CLOSED. Either run release_mode maintenance again with a release that corrects this, or restore the database to the moment the site was closed (snapshot $(cat "$STATE_DIR/snapshot" 2> /dev/null)) and run release_mode reopen"
+    no "THE SITE STAYS CLOSED. Either run release_mode maintenance again with a release that corrects this, or restore the database and run release_mode reopen"
+    no "To lose nothing, restore to a point in time: $(cat "$STATE_DIR/closed-at" 2> /dev/null), when the site had closed. Snapshot $(cat "$STATE_DIR/snapshot" 2> /dev/null) is older: restoring it loses what was saved between the two"
 }
 
 open_new() { # $1 = live slot, closed; $2 = slot whose release migrated the database
@@ -582,7 +614,7 @@ open_new() { # $1 = live slot, closed; $2 = slot whose release migrated the data
     configure "$2"
     start_background "$2" || { no "$2 is live, but its background services did not start; run reconcile"; return 1; }
     retire "$1"
-    rm -f "$STATE_DIR/previous" "$STATE_DIR/migrations" "$STATE_DIR/snapshot"
+    rm -f "$STATE_DIR/previous" "$STATE_DIR/migrations" "$STATE_DIR/snapshot" "$STATE_DIR/closed-at"
     set_phase idle
     verify_live "$2" || { no "there is no way back to $1: release a correction"; return 1; }
     say "✓ released after maintenance: $2 is live; $1 cannot run on this database, so there is no rollback"
@@ -750,9 +782,11 @@ case "$command" in
         move || exit 1
         ;;
     rollback)
-        start_previous "$live" || exit 1
-        target="$(cat "$STATE_DIR/previous")"
-        do_verify "$target" || exit 1
+        target="$(cat "$STATE_DIR/previous" 2> /dev/null)"
+        if ! { start_previous "$live" && do_verify "$target"; }; then
+            [ "$target" != "$candidate" ] || quiet compose "$candidate" stop
+            exit 1
+        fi
         if [ "$target" = legacy ]; then do_move_back; else do_rollback "$live" "$target"; fi || fail "the rollback did not finish; run reconcile"
         say "✓ rolled back: $target is live"
         ;;
@@ -762,7 +796,8 @@ case "$command" in
             "migrating $live "* | "opening $live "*)
                 ! migrating "$candidate" || fail "the migration of the earlier run is still going; run reconcile when it has ended"
                 quiet compose "$candidate" --profile '*' stop
-                echo "$snapshot" > "$STATE_DIR/snapshot"
+                # A snapshot made since then holds the failed migration, so it is not one to go back to.
+                say "the snapshot to go back to is still the first one: $(cat "$STATE_DIR/snapshot")"
                 set_phase "migrating $live $candidate"
                 # Not verified first: the new release may not work on a half migrated database.
                 do_preflight "$live" "$image" closed && do_start "$candidate" "$image" || { stays_closed; exit 1; }

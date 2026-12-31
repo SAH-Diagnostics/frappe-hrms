@@ -70,7 +70,8 @@ jobs:
           case "$RELEASE_MODE:$DEPLOY_STRATEGY" in
             normal:bluegreen) path=release ;;
             normal:inplace | in-place:*) path=in-place ;;
-            maintenance:* | reopen:* | rollback:* | reconcile:* | retire-legacy:*) path="$RELEASE_MODE" ;;
+            maintenance:bluegreen) path=maintenance ;;
+            reopen:* | rollback:* | reconcile:* | retire-legacy:*) path="$RELEASE_MODE" ;;
             *) echo "FATAL: release_mode '$RELEASE_MODE' with DEPLOY_STRATEGY '$DEPLOY_STRATEGY' is not a release path" >&2; exit 1 ;;
           esac
           if [ "$path" = maintenance ] && [ -z "$SNAPSHOT_ID" ]; then

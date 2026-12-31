@@ -203,7 +203,7 @@ for wf in deploy-staging.yml deploy-prod.yml; do
     check "S7 $wf: releases in place until it is switched on" "      DEPLOY_STRATEGY: inplace" "$(grep -E '^ +DEPLOY_STRATEGY:' "$REPO_ROOT/.github/workflows/$wf")"
     check "S7 $wf: a normal release follows DEPLOY_STRATEGY" "0 path=in-place 0 path=release" "$(choose $wf normal inplace) $(choose $wf normal bluegreen)"
     check "S7 $wf: an unknown strategy or mode stops" "1  1 " "$(choose $wf normal blue) $(choose $wf reboot bluegreen)"
-    check "S7 $wf: maintenance needs a snapshot, whatever the strategy" "1  0 path=maintenance 0 path=maintenance" \
+    check "S7 $wf: maintenance needs a snapshot, and is refused while deploys are in place" "1  1  0 path=maintenance" \
         "$(choose $wf maintenance bluegreen) $(SNAPSHOT_ID=snap-1 choose $wf maintenance inplace) $(SNAPSHOT_ID=snap-1 choose $wf maintenance bluegreen)"
     for mode in reopen rollback reconcile retire-legacy in-place; do
         check "S7 $wf: $mode, whatever the strategy" "0 path=$mode 0 path=$mode" "$(choose $wf $mode inplace) $(choose $wf $mode bluegreen)"

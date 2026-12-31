@@ -12,14 +12,14 @@ PART="${1:-}"
 if [ -z "$PART" ]; then
     outputs="$(mktemp -d)"
     trap 'rm -rf "$outputs"' EXIT
-    printf '%s\n' R13 R6 R9 R12 R8 R11 R10 R4 R2 R1 R3 R5 R7 | xargs -P 8 -I{} sh -c 'bash "$1" "$2" > "$3/$2" 2>&1; :' _ "$0" {} "$outputs"
+    printf '%s\n' R14 R13 R6 R9 R12 R8 R11 R10 R4 R2 R1 R3 R5 R7 | xargs -P 8 -I{} sh -c 'bash "$1" "$2" > "$3/$2" 2>&1; :' _ "$0" {} "$outputs"
     cat "$outputs"/*
     passed="$(cat "$outputs"/* | grep -c '^  PASS ')"
     failed="$(cat "$outputs"/* | grep -c '^  FAIL ')"
     finished="$(cat "$outputs"/* | grep -c '^part finished$')"
     echo "-----------------------------------------"
-    echo "passed: $passed   failed: $failed   parts finished: $finished of 13"
-    [ "$failed" -eq 0 ] && [ "$finished" -eq 13 ]
+    echo "passed: $passed   failed: $failed   parts finished: $finished of 14"
+    [ "$failed" -eq 0 ] && [ "$finished" -eq 14 ]
     exit
 fi
 
@@ -72,6 +72,7 @@ if a[0] == "inspect":
     if "Hostname" in line: print(f"host-of-{n} 2026-01-01T00:00:00.123456789Z")
     if "Running" in line: print("true" if up(n) else "false")
     if "ExitCode" in line: print("running 0" if up(n) else "exited " + (W / "migrate-exit").read_text())
+    if "RestartPolicy" in line: print((W / "policy").read_text().strip())
     if "Health" in line: print("healthy" if up(n) else "starting")
     sys.exit(0)
 if a[0] == "image": sys.exit(0 if a[-1] in (W / "images").read_text().split() else 1)
@@ -162,9 +163,15 @@ code=200
 STUB
 printf '#!/usr/bin/env bash\n[ "$1" = -k ] && shift 2\nshift\nexec "$@"\n' > "$WORK/bin/timeout"
 printf '#!/usr/bin/env bash\nexit "${LOCKED:-0}"\n' > "$WORK/bin/flock"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/sleep"
+# An old nginx worker, in $W/draining, ends at the third wait.
+cat > "$WORK/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+[ -s "$W/draining" ] || exit 0
+echo x >> "$W/drain-waits"
+[ -n "${NEVER_DRAINS:-}" ] || [ "$(wc -l < "$W/drain-waits")" -lt 3 ] || { kill "$(cat "$W/draining")"; : > "$W/draining"; echo drained >> "$W/calls"; /bin/sleep 0.1; }
+STUB
 printf '#!/usr/bin/env bash\necho Filesystem; echo "x 1 1 ${DISK:-9000} 1%% /"\n' > "$WORK/bin/df"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$WORK/bin/pgrep"
+printf '#!/usr/bin/env bash\ncat "$W/draining" 2> /dev/null\n' > "$WORK/bin/pgrep"
 # -IS: a Python that skips its site packages starts several times faster, and this one starts often.
 sed -i.bak "1s|.*|#!$(python3 -c 'import sys; print(sys.executable)') -IS|" "$WORK/bin/docker" && rm "$WORK/bin/docker.bak"
 chmod +x "$WORK"/bin/*
@@ -186,7 +193,7 @@ review() { # pairs like same:new, from and to; writes the reviewed migrations
 }
 reset() { # $1 = live slot
     local s
-    rm -rf "$WORK/state" "$WORK/containers" "$WORK/paused" "$WORK/policy" "$WORK"/pending-* "$WORK"/closed-* "$WORK"/db-* "$WORK"/migrate* "$WORK/old-assets"
+    rm -rf "$WORK/state" "$WORK/containers" "$WORK/paused" "$WORK/policy" "$WORK"/pending-* "$WORK"/closed-* "$WORK"/db-* "$WORK"/migrate* "$WORK"/drain* "$WORK/old-assets"
     review
     mkdir -p "$WORK/state/$1" "$WORK/containers"
     echo "erp:v1" > "$WORK/state/$1/image"; : > "$WORK/state/$1/env"
@@ -260,6 +267,12 @@ check "R1 the files of two releases back are still there" "blue green" "$(cat "$
 check "R1 two releases in a row end in the first slot" "blue blue:wb green:- phase:idle previous:green broken-rules:0" "$(state)"
 check "R1 the image of the live release is recorded" "erp:v3" "$(cat "$WORK/state/blue/image")"
 check "R1 the settings of a slot are for root only" "-rw-------" "$(ls -l "$WORK/state/blue/env" | cut -c1-10)"
+open_request() { /bin/sleep 60 & echo $! > "$WORK/draining"; }
+reset blue; open_request
+check "R1 a request that was open during the switch is waited for, before the old slot is touched" "0 yes" "$(erp release erp:v2) $(in_order '^traffic green' '^drained' '^save-cache blue' '^stop erp-blue-web')"
+reset blue; open_request; open="$(cat "$WORK/draining")"
+check "R1 one that does not end is reported, and does not hold up the release for ever" "0 1 0" "$(NEVER_DRAINS=1 erp release erp:v2) $(said 'some old requests were still open') $(grep -c drained "$WORK/calls")"
+kill "$open"
 reset blue
 check "R1 built files that cannot be kept do not stop a release" "0 1 green blue:- green:wb phase:idle previous:blue broken-rules:0" \
     "$(FAIL_ON='assets/' erp release erp:v2) $(said 'were not kept') $(state)"
@@ -357,6 +370,7 @@ reset blue; erp release erp:v2 > /dev/null
 check "R5 a live release too broken to save its cache is still left" "0 $back" "$(FAIL_ON='save-cache' erp rollback) $(state)"
 reset blue; check "R5 nothing to go back to" "1 $untouched" "$(erp rollback) $(state)"
 reset blue; erp release erp:v2 > /dev/null
+check "R5 a previous release that is not healthy: traffic and work stay" "1 green blue:- green:wb phase:idle previous:blue broken-rules:0 0" "$(BROKEN=blue erp rollback) $(state) $(grep -cE '^(traffic|queue|stop|start .*worker)' "$WORK/calls")"
 check "R5 a previous release with another database layout" "1 green blue:- green:wb phase:idle previous:blue broken-rules:0" "$(SCHEMA_v1=old erp rollback) $(state)"
 echo
 fi
@@ -412,7 +426,7 @@ check "R7 the script never flushes Redis, force-kills or removes a volume" 0 "$(
 echo
 fi
 
-if [ "$PART" = R8 ] || [ "$PART" = R9 ]; then
+if [ "$PART" = R8 ] || [ "$PART" = R9 ] || [ "$PART" = R14 ]; then
 legacy() { # a server that has never had slots
     reset blue
     rm -rf "$WORK/state" "$WORK"/containers/*
@@ -433,8 +447,8 @@ if [ "$PART" = R8 ]; then
 echo "R8: the first move, from the old single container to a slot"
 legacy
 check "R8 green is live with all the work; the old container runs on, idle, and a reboot leaves it off" "0 $on_green" "$(erp release erp:v2) $(state) $(old)"
-check "R8 the steps run in the safe order" yes "$(in_order '^compose green up' '^pause legacy' '^cron stop' '^pending-jobs legacy' '^save-cache legacy' '^clear-cache green' '^traffic green' \
-    '^update --restart no' '^pending-jobs legacy' '^save-cache legacy' '^clear-cache green' '^compose green .*configure' '^compose green .*background')"
+check "R8 the steps run in the safe order" yes "$(in_order '^compose green up' '^pause legacy' '^cron stop' '^pending-jobs legacy' '^save-cache legacy' '^clear-cache green' '^update --restart no' '^traffic green' \
+    '^pending-jobs legacy' '^save-cache legacy' '^clear-cache green' '^compose green .*configure' '^compose green .*background')"
 check "R8 the old container is never stopped or signalled" 0 "$(grep -cE '^(stop|start).*docker-' "$WORK/calls")"
 legacy; echo 4 > "$WORK/pending-legacy"
 check "R8 its queued jobs are finished first" "0 $on_green" "$(erp release erp:v2) $(state) $(old)"
@@ -482,7 +496,7 @@ cut_move release 'pause-scheduler' "$on_legacy"
 cut_move release 'service cron stop' "$on_legacy"
 cut_move release 'legacy|docker-frappe-1.* save-cache' "$on_legacy"
 cut_move release 'nginx -t' "$on_green"
-cut_move release 'update --restart no' "$on_green"
+cut_move release 'update --restart no' "$on_legacy"
 cut_move release 'run --rm -T configure' "$on_green"
 cut_move release 'profile background up' "$on_green"
 cut_move release 'erp-green-web-1.* workers' "$on_green"
@@ -495,6 +509,34 @@ cut_move rollback 'update --restart unless-stopped' "$on_legacy"
 cut_move rollback 'resume-scheduler' "$on_legacy"
 cut_move rollback 'stop erp-green-web' "$on_legacy"
 legacy; check "R9 nothing to repair on a server without slots" "0 $on_legacy 0" "$(erp reconcile) $(state) $(old) $(grep -cE '^(start|stop|compose|pause|unpause|update)' "$WORK/calls")"
+echo
+fi
+
+if [ "$PART" = R14 ]; then
+echo "R14: the server restarts during the first move, or during the way back"
+# The restart policy decides what a reboot leaves running.
+reboot() { [ "$(cat "$WORK/policy")" != no ] || printf stopped > "$WORK/containers/docker-frappe-1"; }
+forward="green blue:- green:wb phase:idle previous:none broken-rules:0 old:stopped/no"
+cut_by_reboot() { # $1 = release|rollback, $2 = the call it is cut at, $3 = the state wanted
+    if [ "$1" = release ]; then legacy; else moved; fi
+    KILL_AT="$2" erp "$1" erp:v2 > /dev/null
+    check "R14 a reboot during $1 at '$2': the script died there" KILLED "$(tail -1 "$WORK/calls")"
+    reboot
+    check "R14 a reboot during $1 at '$2': one side serves with all the work" "0 $3" "$(REBOOTED=1 erp reconcile) $(state) $(old)"
+}
+cut_by_reboot release 'pause-scheduler' "$on_legacy"
+cut_by_reboot release 'nginx -t' "$forward"
+cut_by_reboot release 'run --rm -T configure' "$forward"
+cut_by_reboot release 'erp-green-web-1.* workers' "$forward"
+cut_by_reboot rollback 'nginx -t' "$forward"
+cut_by_reboot rollback 'erp-green-web-1.* pending-jobs' "$forward"
+check "R14 and it says that jobs can be missing" 1 "$(said 'had not run yet will not run')"
+check "R14 and the next release works" "0 blue blue:wb green:- phase:idle previous:green broken-rules:0" "$(erp release erp:v3) $(state)"
+cut_by_reboot rollback 'stop -t 1560 erp-green-worker' "$forward"
+cut_by_reboot rollback 'resume-scheduler' "$on_legacy"
+moved; KILL_AT='erp-green-web-1.* pending-jobs' erp rollback > /dev/null; reboot
+REBOOTED=1 KILL_AT='profile background up|start .*erp-green-worker' erp reconcile > /dev/null
+check "R14 the repair itself can be cut and repeated" "0 $forward" "$(REBOOTED=1 erp reconcile) $(state) $(old)"
 echo
 fi
 
@@ -589,7 +631,8 @@ fi
 
 if [ "$PART" = R12 ]; then
 echo "R12: a maintenance release that fails"
-check "R12 the migration fails: the site stays closed" "1 1 $shut" "$(fail_it) $(said 'STAYS CLOSED.*snap-1') $(state) $(closed blue)"
+check "R12 the migration fails: the site stays closed" "1 1 $shut" "$(fail_it) $(said 'STAYS CLOSED') $(state) $(closed blue)"
+check "R12 it names the time to restore to, and that the snapshot is older" 1 "$(said "point in time: $(cat "$WORK/state/closed-at"), .*Snapshot snap-1 is older")"
 check "R12 a repair or a reboot does not open it" "1 $shut" "$(MIGRATE_EXIT=1 erp reconcile) $(state) $(closed blue)"
 check "R12 nor does a normal release or a rollback" "1 1 $shut" "$(erp release erp:v3) $(erp rollback) $(state) $(closed blue)"
 check "R12 it is not opened on a database that was not restored" "1 1 $shut" "$(erp reopen) $(said 'Restore it first') $(state) $(closed blue)"
@@ -598,6 +641,8 @@ restore; check "R12 once restored, the old release is open with all the work" "0
 check "R12 and the next maintenance release starts afresh" "0 $done_green" "$(erp maintenance erp:v2 snap-2) $(state)"
 fail_it > /dev/null
 check "R12 a corrected release completes it" "0 $done_green 1" "$(erp maintenance erp:v3 snap-1) $(state) $(grep -c 'migrate up' "$WORK/calls")"
+fail_it > /dev/null; closed_at="$(cat "$WORK/state/closed-at")"
+check "R12 a second failure still names the first snapshot and time" "1 1" "$(MIGRATE_EXIT=1 erp maintenance erp:v3 snap-9) $(said "$closed_at, .*Snapshot snap-1 is older")"
 fail_it > /dev/null; cp "$WORK/db-migration" "$WORK/migrated-first"; MIGRATE_EXIT=1 erp maintenance erp:v3 snap-1 > /dev/null
 check "R12 failed twice: the database of the first attempt is refused as well" "1 1" \
     "$(mv "$WORK/migrated-first" "$WORK/db-migration"; erp reopen) $(said 'Restore it first')"

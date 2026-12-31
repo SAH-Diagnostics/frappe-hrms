@@ -66,6 +66,9 @@ conf.update(
     redis_socketio=os.environ["FRAPPE_REDIS_QUEUE"],
     default_site=os.environ["SITE_NAME"],
     webserver_port=443,
+    # A switch pauses the workers for minutes. Above this many waiting jobs, 500 unless it is set,
+    # Frappe answers 503 to every request that queues one, and so to most saves.
+    max_queued_jobs=10000,
 )
 with open(path + ".tmp", "w") as f:
     json.dump(conf, f, indent=1)

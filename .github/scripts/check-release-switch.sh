@@ -119,7 +119,7 @@ request() { # $1 = kind, $2 = text the answer must contain, then curl arguments
         echo "$kind" >> "$work/good.$kind"
         return 0
     fi
-    echo "$(date -u +%T) $kind: status $code $(head -c 200 "$work/error.$kind")" >> "$work/bad.$kind"
+    echo "$(date -u +%T) $kind: status $code $(head -c 200 "$work/error.$kind") $(tr -d '\n' < "$work/body.$kind" 2> /dev/null | grep -oE '"(exc_type|exception)": *"[^"]{0,160}' | head -2 | tr '\n' ' ')" >> "$work/bad.$kind"
     return 1
 }
 until_stopped() { while [ ! -e "$work/stop" ]; do "$@" || true; done; }

@@ -67,7 +67,7 @@ result=running
 deadline=$((SECONDS + FOLLOW_SECONDS))
 while [ "$result" = running ]; do
     if [ "$SECONDS" -ge "$deadline" ]; then
-        echo "FATAL: still running after ${FOLLOW_SECONDS}s. It was not stopped and goes on, on the server." >&2
+        echo "FATAL: still running after ${FOLLOW_SECONDS}s. It was not stopped and goes on, on the server. Run this workflow with release_mode reconcile later: it says how the run ended and repairs it if needed." >&2
         exit 1
     fi
     sleep "$POLL_INTERVAL"

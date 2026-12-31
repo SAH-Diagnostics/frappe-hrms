@@ -136,6 +136,7 @@ check "S4 slot.sh: the common config points at this slot's cache and the shared 
     "$(conf redis_cache) $(conf redis_queue) $(conf redis_socketio)"
 check "S4 slot.sh: and at the database, the site and port 443" "db.invalid 3306 erp.example.com 443" \
     "$(conf db_host) $(conf db_port) $(conf default_site) $(conf webserver_port)"
+check "S4 slot.sh: and lets jobs wait while a switch has paused the workers" 10000 "$(conf max_queued_jobs)"
 check "S4 slot.sh: and keeps what the image had set" True "$(conf live_reload)"
 before="$(cat "$SITE/site_config.json")"
 refused() { check "S4 slot.sh: $1" "1 " "$(slot web) $(calls)"; }
