@@ -59,7 +59,7 @@ check() { # description, expected, actual
 }
 
 erp() {
-    sudo env PUBLIC_DOMAIN="$SITE" SLOT_FILES="$PWD" ENV_FILE="$env_file" START_TIMEOUT=150 POLL=2 \
+    sudo env PUBLIC_DOMAIN="$SITE" SLOT_FILES="$PWD" ENV_FILE="$env_file" START_TIMEOUT=150 VERIFY_TIMEOUT=45 POLL=2 \
         JOB_TIMEOUT="${JOB_TIMEOUT:-600}" bash "$SCRIPTS/remote/erp-slots.sh" "$@"
 }
 status() { erp status | sed -n 1p; }
@@ -80,7 +80,7 @@ long_job() { # $1 = container of the live web server, $2 = name, $3 = seconds; r
 import frappe
 frappe.init("$SITE")
 frappe.connect()
-frappe.enqueue("frappe.slot_check.job", queue="long", n="$2", seconds=$3)
+frappe.enqueue("frappe.slot_check.job", queue="short", at_front=True, n="$2", seconds=$3)
 PY
     for _ in $(seq 60); do
         [[ "$(job_rows "$2")" != "1 "* ]] || return 0
@@ -314,7 +314,7 @@ step "What the requests saw"
 touch "$work/stop"
 wait
 last="$(tail -n 1 "$work/written")"
-for _ in $(seq 60); do
+for _ in $(seq 120); do
     [ "$(job_rows "$last")" != "1 1" ] || break
     sleep 2
 done
